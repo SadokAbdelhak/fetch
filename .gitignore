@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+*.spec
+
+# Testing & logs
+.pytest_cache/
+logs/
+*.log
+
+# Downloads & temp test outputs
+downloads/
+test_downloads/
+*.part
+*.ytdl
