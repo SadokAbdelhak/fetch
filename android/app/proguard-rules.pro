@@ -1,0 +1,5 @@
+-keep class com.yausername.** { *; }
+-dontwarn com.yausername.**
+-keep class com.arthenica.** { *; }
+-dontwarn com.arthenica.**
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

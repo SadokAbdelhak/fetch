@@ -76,10 +76,11 @@ class DownloadWorker(QThread):
     progress = Signal(object)  # DownloadProgress
     finished = Signal(object)  # DownloadResult
 
-    def __init__(self, downloader: MediaDownloader, request: DownloadRequest) -> None:
+    def __init__(self, downloader: MediaDownloader, request: DownloadRequest, rate_limit_provider=None) -> None:
         super().__init__()
         self._downloader = downloader
         self._request = request
+        self._rate_limit_provider = rate_limit_provider
         self.cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -90,6 +91,7 @@ class DownloadWorker(QThread):
             self._request,
             lambda p: self.progress.emit(p),
             self.cancel_event,
+            rate_limit_provider=self._rate_limit_provider,
         )
         self.finished.emit(result)
 

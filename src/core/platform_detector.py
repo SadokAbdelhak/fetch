@@ -1,4 +1,4 @@
-"""Per-platform URL detection, validation, and canonicalization."""
+"""Per-platform URL detection, playlist detection, validation, and multi-URL extraction."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from urllib.parse import parse_qs, urlparse
 from src.core.models import PlatformId
 
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_PLAYLIST_RE = re.compile(r"^[A-Za-z0-9_-]{10,}$")
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 
 _PLATFORM_HOSTS: dict[PlatformId, set[str]] = {
     PlatformId.YOUTUBE: {
@@ -71,6 +73,7 @@ class ValidatedPlatformUrl:
     original_url: str
     canonical_url: str
     cache_key: str
+    is_playlist: bool = False
 
 
 class UrlValidationError(ValueError):
@@ -85,6 +88,39 @@ def detect_platform_from_host(host: str) -> PlatformId | None:
     return None
 
 
+def detect_platform_for_url(raw_url: str) -> PlatformId | None:
+    """Return the PlatformId if raw_url belongs to a supported platform, else None."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return None
+    if "://" not in cleaned and "." in cleaned.split("/")[0]:
+        cleaned = f"https://{cleaned}"
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    return detect_platform_from_host(parsed.hostname or "")
+
+
+def extract_urls_from_text(text: str) -> list[str]:
+    """Extract candidate URLs from multi-line or dropped text."""
+    if not text:
+        return []
+    found: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        matches = _URL_EXTRACT_RE.findall(stripped)
+        if matches:
+            found.extend(m.rstrip(".,;)") for m in matches)
+        elif "." in stripped and " " not in stripped:
+            found.append(stripped)
+    return found
+
+
 def _ensure_scheme(raw_url: str) -> str:
     cleaned = (raw_url or "").strip()
     if not cleaned:
@@ -94,7 +130,20 @@ def _ensure_scheme(raw_url: str) -> str:
     return cleaned
 
 
-def validate_platform_url(raw_url: str, expected_platform: PlatformId) -> ValidatedPlatformUrl:
+def validate_any_supported_url(raw_url: str) -> ValidatedPlatformUrl:
+    """Detect platform automatically and validate the URL."""
+    platform = detect_platform_for_url(raw_url)
+    if platform is None:
+        raise UrlValidationError("Unsupported or invalid media URL.")
+    return validate_platform_url(raw_url, platform)
+
+
+def validate_platform_url(
+    raw_url: str,
+    expected_platform: PlatformId,
+    *,
+    allow_youtube_playlist: bool = True,
+) -> ValidatedPlatformUrl:
     """Validate and normalize a URL for the selected platform screen."""
     cleaned = _ensure_scheme(raw_url)
     try:
@@ -108,18 +157,34 @@ def validate_platform_url(raw_url: str, expected_platform: PlatformId) -> Valida
     host = (parsed.hostname or "").lower()
     detected = detect_platform_from_host(host)
     if detected is None:
-        raise UrlValidationError(
-            f"Please enter a valid {expected_platform.display_name} URL."
-        )
+        raise UrlValidationError(f"Please enter a valid {expected_platform.display_name} URL.")
     if detected != expected_platform:
         raise UrlValidationError(
-            f"That looks like a {detected.display_name} link. Go back to Home and select {detected.display_name}."
+            f"That looks like a {detected.display_name} link. Switch to {detected.display_name} to analyze it."
         )
 
     path_parts = [p for p in parsed.path.split("/") if p]
     query = parse_qs(parsed.query)
 
     if expected_platform == PlatformId.YOUTUBE:
+        list_vals = query.get("list")
+        list_id = list_vals[0] if list_vals else None
+
+        # Dedicated playlist URL or watch URL pointing primarily to a playlist
+        if path_parts and path_parts[0] == "playlist":
+            if not allow_youtube_playlist:
+                raise UrlValidationError("Playlist URLs are not allowed in single-video mode.")
+            if not list_id or not _YT_PLAYLIST_RE.match(list_id):
+                raise UrlValidationError("Could not find a valid YouTube playlist ID in that URL.")
+            canonical = f"https://www.youtube.com/playlist?list={list_id}"
+            return ValidatedPlatformUrl(
+                platform=PlatformId.YOUTUBE,
+                original_url=raw_url.strip(),
+                canonical_url=canonical,
+                cache_key=f"youtube_playlist:{list_id}",
+                is_playlist=True,
+            )
+
         video_id: str | None = None
         if host in ("youtu.be", "www.youtu.be"):
             if path_parts:
@@ -130,10 +195,6 @@ def validate_platform_url(raw_url: str, expected_platform: PlatformId) -> Valida
                 video_id = v_vals[0]
         elif len(path_parts) >= 2 and path_parts[0] in ("shorts", "live", "embed", "v"):
             video_id = path_parts[1]
-        elif path_parts and path_parts[0] == "playlist":
-            raise UrlValidationError(
-                "Playlist-only URLs are not supported. Please paste a single YouTube video URL."
-            )
 
         if not video_id or not _YT_ID_RE.match(video_id):
             raise UrlValidationError("Could not find a valid 11-character YouTube video ID in that URL.")
@@ -144,6 +205,7 @@ def validate_platform_url(raw_url: str, expected_platform: PlatformId) -> Valida
             original_url=raw_url.strip(),
             canonical_url=canonical,
             cache_key=f"youtube:{video_id}",
+            is_playlist=False,
         )
 
     if expected_platform == PlatformId.TIKTOK:
@@ -181,7 +243,9 @@ def validate_platform_url(raw_url: str, expected_platform: PlatformId) -> Valida
         )
 
     if expected_platform == PlatformId.TWITTER:
-        if "status" not in path_parts and not (len(path_parts) >= 2 and path_parts[0] == "i" and path_parts[1] == "status"):
+        if "status" not in path_parts and not (
+            len(path_parts) >= 2 and path_parts[0] == "i" and path_parts[1] == "status"
+        ):
             raise UrlValidationError(
                 "Please enter a valid X (Twitter) post URL (e.g. x.com/user/status/123456...)."
             )

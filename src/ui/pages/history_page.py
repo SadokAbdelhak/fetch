@@ -1,10 +1,10 @@
-"""Lightweight download history screen backed by SQLite."""
+"""Download History screen backed by portable data/history.db."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.database import AppDatabase
+from src.core.database import HistoryDatabase
 from src.core.models import HistoryEntry, format_bytes
 from src.ui.file_actions import open_file_in_os, open_folder_in_os
 from src.ui.icons import get_platform_icon, get_ui_icon
@@ -28,9 +28,7 @@ from src.ui.workers import ThumbnailWorker
 class HistoryPage(QWidget):
     """Displays completed downloads with open, reveal, and remove-entry actions."""
 
-    back_requested = Signal()
-
-    def __init__(self, database: AppDatabase, parent=None) -> None:
+    def __init__(self, database: HistoryDatabase, parent=None) -> None:
         super().__init__(parent)
         self._db = database
         self._palette: ThemePalette | None = None
@@ -45,12 +43,6 @@ class HistoryPage(QWidget):
         root.setSpacing(12)
 
         top = QHBoxLayout()
-        self._back_btn = QPushButton("Back")
-        self._back_btn.setProperty("variant", "ghost")
-        self._back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._back_btn.clicked.connect(self.back_requested.emit)
-        top.addWidget(self._back_btn)
-
         title = QLabel("Download History")
         title.setProperty("role", "title")
         top.addWidget(title)
@@ -101,7 +93,7 @@ class HistoryPage(QWidget):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             el.addWidget(lbl)
 
-            sub = QLabel("Completed downloads will appear here. Removing entries never deletes files on disk.")
+            sub = QLabel("Completed downloads appear here. Removing entries never deletes files on disk.")
             sub.setProperty("role", "muted")
             sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
             el.addWidget(sub)
@@ -217,7 +209,6 @@ class HistoryPage(QWidget):
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._banner.apply_theme(palette)
-        self._back_btn.setIcon(get_ui_icon("back", palette.text_secondary, 14))
         self._clear_btn.setIcon(get_ui_icon("trash", palette.text_secondary, 14))
         if self.isVisible():
             self.refresh()

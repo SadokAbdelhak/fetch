@@ -1,55 +1,112 @@
-"""Unit tests for SQLite preferences and download history persistence."""
+"""Tests for Portable Mode storage, JSON settings, HistoryDatabase, and LinkHistoryDatabase."""
 
+import shutil
 from pathlib import Path
 
-from src.core.database import AppDatabase
+from src.config import get_data_dir, set_portable_root_override
+from src.core.database import HistoryDatabase, LinkHistoryDatabase
 from src.core.models import AppSettings, PlatformId
+from src.core.settings_store import SettingsStore
 
 
-def test_settings_persistence_across_restarts(tmp_path: Path) -> None:
-    db_file = tmp_path / "test_whisperer.db"
-    db1 = AppDatabase(db_file)
-    settings = AppSettings(
-        theme="midnight",
-        download_dir=str(tmp_path),
-        default_video_quality="720p",
-        default_file_format="webm",
-        auto_open_folder=True,
-    )
-    db1.save_settings(settings)
+def test_portable_mode_relocation_preserves_data(tmp_path: Path) -> None:
+    dir_a = tmp_path / "USB_A" / "FETCH"
+    dir_b = tmp_path / "PC_B" / "FETCH"
+    set_portable_root_override(dir_a)
+    try:
+        store_a = SettingsStore()
+        custom_dl = dir_a / "downloads" / "YouTube"
+        custom_dl.mkdir(parents=True, exist_ok=True)
+        settings = AppSettings(
+            theme="midnight",
+            download_dir=str(dir_a / "downloads"),
+            platform_dirs={"youtube": str(custom_dl)},
+            smart_naming_enabled=True,
+            auto_organize_enabled=True,
+        )
+        store_a.save(settings)
 
-    # Reopen from a fresh AppDatabase instance (simulating restart)
-    db2 = AppDatabase(db_file)
-    loaded = db2.load_settings()
-    assert loaded.theme == "midnight"
-    assert loaded.download_dir == str(tmp_path)
-    assert loaded.default_video_quality == "720p"
-    assert loaded.default_file_format == "webm"
-    assert loaded.auto_open_folder is True
+        hdb_a = HistoryDatabase()
+        hdb_a.add_history(
+            platform=PlatformId.YOUTUBE,
+            title="Test Video",
+            file_name="test.mp4",
+            file_path=str(custom_dl / "test.mp4"),
+            thumbnail_url=None,
+            file_size_bytes=1024,
+            format_label="MP4 · 1080p",
+        )
+        ldb_a = LinkHistoryDatabase()
+        ldb_a.record_analyzed_link(
+            url="https://www.youtube.com/watch?v=YE7VzlLtp-4",
+            platform=PlatformId.YOUTUBE,
+            title="Big Buck Bunny",
+            creator="Blender",
+        )
+        assert (dir_a / "data" / "settings.json").exists()
+        assert (dir_a / "data" / "history.db").exists()
+        assert (dir_a / "data" / "links.db").exists()
+
+        # Simulate moving the entire portable FETCH folder to another computer
+        shutil.copytree(dir_a, dir_b)
+        set_portable_root_override(dir_b)
+
+        store_b = SettingsStore()
+        loaded = store_b.load()
+        assert loaded.theme == "midnight"
+        assert loaded.smart_naming_enabled is True
+        resolved_yt = SettingsStore.resolve_base_download_dir(loaded, PlatformId.YOUTUBE)
+        assert resolved_yt.resolve() == (dir_b / "downloads" / "YouTube").resolve()
+
+        hdb_b = HistoryDatabase()
+        assert len(hdb_b.list_history()) == 1
+        ldb_b = LinkHistoryDatabase()
+        assert len(ldb_b.list_links()) == 1
+        assert get_data_dir().resolve() == (dir_b / "data").resolve()
+    finally:
+        set_portable_root_override(None)
 
 
-def test_history_crud_preserves_disk_file_on_remove(tmp_path: Path) -> None:
-    db_file = tmp_path / "test_history.db"
-    db = AppDatabase(db_file)
-
+def test_history_and_link_history_operations(tmp_path: Path) -> None:
+    hdb = HistoryDatabase(tmp_path / "history.db")
     media_file = tmp_path / "clip.mp4"
-    media_file.write_bytes(b"sample-video-bytes")
+    media_file.write_bytes(b"123456")
 
-    entry_id = db.add_history(
+    hid = hdb.add_history(
         platform=PlatformId.TIKTOK,
-        title="Sample TikTok",
+        title="Clip",
         file_name=media_file.name,
         file_path=str(media_file),
-        thumbnail_url="https://example.com/thumb.jpg",
-        file_size_bytes=len(b"sample-video-bytes"),
+        thumbnail_url=None,
+        file_size_bytes=6,
         format_label="MP4 · 1080p",
     )
+    assert len(hdb.list_history()) == 1
+    hdb.remove_history_entry(hid)
+    assert len(hdb.list_history()) == 0
+    assert media_file.exists()
 
-    entries = db.list_history()
-    assert len(entries) == 1
-    assert entries[0].id == entry_id
-    assert entries[0].platform == PlatformId.TIKTOK
-
-    db.remove_history_entry(entry_id)
-    assert db.list_history() == []
-    assert media_file.exists()  # Must NEVER delete actual file on disk
+    ldb = LinkHistoryDatabase(tmp_path / "links.db")
+    lid1 = ldb.record_analyzed_link(
+        url="https://www.youtube.com/watch?v=YE7VzlLtp-4",
+        platform=PlatformId.YOUTUBE,
+        title="Big Buck Bunny",
+        creator="Blender",
+    )
+    ldb.record_analyzed_link(
+        url="https://www.tiktok.com/@creator/video/1234567890",
+        platform=PlatformId.TIKTOK,
+        title="Dance",
+        creator="Creator",
+    )
+    assert len(ldb.list_links(search="Bunny")) == 1
+    assert len(ldb.list_links(platform=PlatformId.TIKTOK)) == 1
+    ldb.update_availability_status(lid1, "available")
+    ldb.update_download_status("https://www.youtube.com/watch?v=YE7VzlLtp-4", "downloaded")
+    yt_entries = ldb.list_links(platform=PlatformId.YOUTUBE)
+    assert yt_entries[0].availability_status == "available"
+    assert yt_entries[0].download_status == "downloaded"
+    ldb.remove_entry(lid1)
+    assert len(ldb.list_links()) == 1
+    ldb.clear()
+    assert len(ldb.list_links()) == 0

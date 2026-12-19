@@ -1,10 +1,10 @@
-"""Dedicated platform download screen adapting cleanly to video, audio, image, GIF, and carousels."""
+"""Dedicated platform download screen with single download, queue, playlist, and smart naming support."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -21,9 +21,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.config import get_default_download_dir
 from src.core.analyzer import MediaAnalyzer
+from src.core.database import LinkHistoryDatabase
 from src.core.downloader import MediaDownloader
+from src.core.file_manager import SmartNamer, sanitize_component
 from src.core.models import (
     AppSettings,
     AudioFormatOption,
@@ -34,26 +35,32 @@ from src.core.models import (
     MediaAnalysis,
     MediaType,
     PlatformId,
+    PlaylistVideoItem,
     VideoFormatOption,
     format_bytes,
     format_eta,
     format_speed,
 )
 from src.core.platform_detector import UrlValidationError, validate_platform_url
+from src.core.queue_manager import DownloadQueueManager
+from src.core.settings_store import SettingsStore
 from src.ui.file_actions import open_file_in_os, open_folder_in_os
 from src.ui.icons import get_platform_icon, get_ui_icon
+from src.ui.pages.batch_page import _pick_audio_option, _pick_video_option
 from src.ui.themes import ThemePalette
 from src.ui.widgets.banner import NotificationBanner
 from src.ui.widgets.carousel_grid import CarouselSelectorWidget
+from src.ui.widgets.elided_label import ElidedPathLabel
 from src.ui.widgets.description_box import (
     ExpandableDescription,
     placeholder_pixmap,
     rounded_cover_pixmap,
 )
+from src.ui.widgets.playlist_panel import PlaylistSelectorWidget
 from src.ui.workers import AnalyzeWorker, DownloadWorker, ThumbnailWorker
 
 _URL_PLACEHOLDERS: dict[PlatformId, str] = {
-    PlatformId.YOUTUBE: "Paste a YouTube link (youtube.com/watch?v=... or youtu.be/...)",
+    PlatformId.YOUTUBE: "Paste a YouTube video, Short, or playlist URL...",
     PlatformId.TIKTOK: "Paste a TikTok link (tiktok.com/@user/video/... or vm.tiktok.com/...)",
     PlatformId.INSTAGRAM: "Paste an Instagram link (instagram.com/reel/... or /p/...)",
     PlatformId.TWITTER: "Paste an X (Twitter) link (x.com/user/status/...)",
@@ -62,35 +69,86 @@ _URL_PLACEHOLDERS: dict[PlatformId, str] = {
 }
 
 
+class _PlaylistResolveWorker(QThread):
+    progress = Signal(int, int, str)
+    finished_requests = Signal(list, list)  # list[DownloadRequest], list[str errors]
+
+    def __init__(
+        self,
+        analyzer: MediaAnalyzer,
+        items: list[PlaylistVideoItem],
+        quality_pref: str,
+        fmt_pref: str,
+        output_dir: Path,
+    ) -> None:
+        super().__init__()
+        self._analyzer = analyzer
+        self._items = items
+        self._quality = quality_pref
+        self._fmt = fmt_pref
+        self._output_dir = output_dir
+
+    def run(self) -> None:
+        requests: list[DownloadRequest] = []
+        errors: list[str] = []
+        want_audio = self._fmt in ("m4a", "mp3")
+        total = len(self._items)
+
+        for idx, item in enumerate(self._items, start=1):
+            self.progress.emit(idx, total, item.title)
+            try:
+                a = self._analyzer.analyze(item.url, PlatformId.YOUTUBE, allow_youtube_playlist=False)
+                if want_audio and a.audio_options:
+                    aopt = _pick_audio_option(a, self._fmt)
+                    requests.append(DownloadRequest(analysis=a, mode="audio", output_dir=self._output_dir, audio_option=aopt))
+                elif a.video_options:
+                    vopt = _pick_video_option(a, self._quality, self._fmt)
+                    requests.append(DownloadRequest(analysis=a, mode="video", output_dir=self._output_dir, video_option=vopt))
+                elif a.audio_options:
+                    aopt = _pick_audio_option(a, self._fmt)
+                    requests.append(DownloadRequest(analysis=a, mode="audio", output_dir=self._output_dir, audio_option=aopt))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{item.title}: {exc}")
+
+        self.finished_requests.emit(requests, errors)
+
+
 class PlatformPage(QWidget):
     """Dedicated analysis and download screen for the active platform."""
 
     back_requested = Signal()
-    open_settings = Signal()
-    open_history = Signal()
+    open_queue = Signal()
+    send_to_sync_requested = Signal(str)
     download_completed = Signal(object, object)  # MediaAnalysis, DownloadResult
+    download_failed = Signal(object, object)  # MediaAnalysis, DownloadResult
 
     def __init__(
         self,
         analyzer: MediaAnalyzer,
         downloader: MediaDownloader,
+        queue_manager: DownloadQueueManager,
+        link_db: LinkHistoryDatabase,
         settings: AppSettings,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._analyzer = analyzer
         self._downloader = downloader
+        self._queue = queue_manager
+        self._link_db = link_db
         self._settings = settings
         self._platform = PlatformId.YOUTUBE
         self._palette: ThemePalette | None = None
 
-        self._output_dir: Path = settings.resolved_download_dir(get_default_download_dir())
+        self._output_dir: Path = SettingsStore.resolve_base_download_dir(settings, self._platform)
         self._analysis: MediaAnalysis | None = None
         self._last_result: DownloadResult | None = None
 
         self._analyze_worker: AnalyzeWorker | None = None
         self._download_worker: DownloadWorker | None = None
         self._thumb_worker: ThumbnailWorker | None = None
+        self._playlist_worker: _PlaylistResolveWorker | None = None
+        self._filename_edited_manually = False
 
         self._display_pct = 0.0
         self._target_pct = 0.0
@@ -98,7 +156,6 @@ class PlatformPage(QWidget):
         self._anim_timer.setInterval(33)
         self._anim_timer.timeout.connect(self._tick_progress_animation)
 
-        # Lookup maps for option dropdowns
         self._container_map: dict[str, str] = {}
         self._res_map: dict[str, tuple[int, int, bool]] = {}
         self._codec_map: dict[str, VideoFormatOption] = {}
@@ -116,11 +173,10 @@ class PlatformPage(QWidget):
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(12)
 
-        # Top bar
         top = QHBoxLayout()
         top.setSpacing(10)
 
-        self._back_btn = QPushButton("Back")
+        self._back_btn = QPushButton("Platforms")
         self._back_btn.setProperty("variant", "ghost")
         self._back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._back_btn.clicked.connect(self._on_back_clicked)
@@ -133,24 +189,9 @@ class PlatformPage(QWidget):
         self._plat_title_lbl = QLabel("YouTube")
         self._plat_title_lbl.setProperty("role", "title")
         top.addWidget(self._plat_title_lbl)
-
         top.addStretch(1)
-
-        self._history_btn = QPushButton("History")
-        self._history_btn.setProperty("variant", "ghost")
-        self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._history_btn.clicked.connect(self.open_history.emit)
-        top.addWidget(self._history_btn)
-
-        self._settings_btn = QPushButton("Settings")
-        self._settings_btn.setProperty("variant", "ghost")
-        self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._settings_btn.clicked.connect(self.open_settings.emit)
-        top.addWidget(self._settings_btn)
-
         root.addLayout(top)
 
-        # Main scroll area for clean responsiveness
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         content = QWidget()
@@ -180,6 +221,12 @@ class PlatformPage(QWidget):
         self._analyze_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._analyze_btn.clicked.connect(self._on_analyze_clicked)
         ul.addWidget(self._analyze_btn)
+
+        self._send_sync_btn = QPushButton("Send")
+        self._send_sync_btn.setToolTip("Send URL to a paired FETCH device")
+        self._send_sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_sync_btn.clicked.connect(lambda: self.send_to_sync_requested.emit(self._url_input.text().strip()))
+        ul.addWidget(self._send_sync_btn)
 
         self._content_layout.addWidget(url_card)
 
@@ -247,8 +294,13 @@ class PlatformPage(QWidget):
 
         self._carousel_selector = CarouselSelectorWidget()
         self._carousel_selector.setVisible(False)
-        self._carousel_selector.selection_changed.connect(self._on_carousel_selection_changed)
+        self._carousel_selector.selection_changed.connect(lambda _c: self._refresh_download_button())
         al.addWidget(self._carousel_selector)
+
+        self._playlist_selector = PlaylistSelectorWidget()
+        self._playlist_selector.setVisible(False)
+        self._playlist_selector.selection_changed.connect(lambda _c: self._refresh_download_button())
+        al.addWidget(self._playlist_selector)
 
         self._content_layout.addWidget(self._analysis_card)
 
@@ -310,41 +362,85 @@ class PlatformPage(QWidget):
         self._audio_opts_row.setVisible(False)
         ol.addWidget(self._audio_opts_row)
 
+        # Playlist options row
+        self._playlist_opts_row = QWidget()
+        por = QHBoxLayout(self._playlist_opts_row)
+        por.setContentsMargins(0, 0, 0, 0)
+        por.setSpacing(10)
+        self._pl_fmt_combo = self._add_dropdown_col(por, "Playlist Format", lambda _t: None)
+        self._pl_fmt_combo.addItems(["MP4 (Video)", "WebM (Video)", "M4A (Audio Only)", "MP3 (Audio Only)"])
+        self._pl_qual_combo = self._add_dropdown_col(por, "Target Quality", lambda _t: None)
+        self._pl_qual_combo.addItems(["best", "1080p", "720p", "480p"])
+        self._playlist_opts_row.setVisible(False)
+        ol.addWidget(self._playlist_opts_row)
+
         # Image / Carousel summary note
         self._asset_note_lbl = QLabel("")
         self._asset_note_lbl.setProperty("role", "subtitle")
         self._asset_note_lbl.setVisible(False)
         ol.addWidget(self._asset_note_lbl)
 
+        # Smart File Naming preview & restore row
+        self._filename_row = QWidget()
+        fnl = QHBoxLayout(self._filename_row)
+        fnl.setContentsMargins(0, 0, 0, 0)
+        fnl.setSpacing(8)
+        fn_lbl = QLabel("Filename:")
+        fn_lbl.setProperty("role", "muted")
+        fnl.addWidget(fn_lbl)
+
+        self._filename_input = QLineEdit()
+        self._filename_input.textEdited.connect(self._on_filename_manually_edited)
+        fnl.addWidget(self._filename_input, 1)
+
+        self._restore_name_btn = QPushButton("Restore Original")
+        self._restore_name_btn.setProperty("variant", "ghost")
+        self._restore_name_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._restore_name_btn.clicked.connect(self._on_restore_original_name)
+        fnl.addWidget(self._restore_name_btn)
+        ol.addWidget(self._filename_row)
+
         # Destination folder row
         dest_frame = QFrame()
         dest_frame.setProperty("surface", True)
         dl = QHBoxLayout(dest_frame)
         dl.setContentsMargins(12, 8, 8, 8)
-        dl.setSpacing(10)
+        dl.setSpacing(8)
 
         save_lbl = QLabel("Save to")
         save_lbl.setProperty("role", "muted")
         dl.addWidget(save_lbl)
 
-        self._dest_lbl = QLabel(str(self._output_dir))
+        self._dest_lbl = ElidedPathLabel(str(self._output_dir))
         dl.addWidget(self._dest_lbl, 1)
 
         self._browse_btn = QPushButton("Browse")
         self._browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._browse_btn.clicked.connect(self._on_browse_clicked)
         dl.addWidget(self._browse_btn)
+
+        self._open_dest_btn = QPushButton("Open")
+        self._open_dest_btn.setProperty("variant", "ghost")
+        self._open_dest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._open_dest_btn.clicked.connect(lambda: open_folder_in_os(None, self._output_dir))
+        dl.addWidget(self._open_dest_btn)
         ol.addWidget(dest_frame)
 
         # Action buttons
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
-        self._download_btn = QPushButton("Download")
+        self._download_btn = QPushButton("Download Now")
         self._download_btn.setProperty("variant", "primary")
         self._download_btn.setMinimumHeight(38)
         self._download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._download_btn.clicked.connect(self._on_download_clicked)
         act_row.addWidget(self._download_btn, 1)
+
+        self._add_queue_btn = QPushButton("Add to Queue")
+        self._add_queue_btn.setMinimumHeight(38)
+        self._add_queue_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._add_queue_btn.clicked.connect(self._on_add_to_queue_clicked)
+        act_row.addWidget(self._add_queue_btn)
 
         self._cancel_btn = QPushButton("Cancel")
         self._cancel_btn.setProperty("variant", "danger")
@@ -433,11 +529,11 @@ class PlatformPage(QWidget):
     # ------------------------------------------------------------------
     # Public Lifecycle
     # ------------------------------------------------------------------
-    def set_platform(self, platform: PlatformId) -> None:
+    def set_platform(self, platform: PlatformId, *, prefill_url: str = "", auto_analyze: bool = False) -> None:
         self._platform = platform
         self._plat_title_lbl.setText(platform.display_name)
         self._url_input.setPlaceholderText(_URL_PLACEHOLDERS[platform])
-        self._url_input.clear()
+        self._url_input.setText(prefill_url)
         self._banner.hide()
         self._analysis = None
         self._last_result = None
@@ -448,25 +544,29 @@ class PlatformPage(QWidget):
         self.apply_settings(self._settings)
         self._refresh_platform_icon()
         self._url_input.setFocus()
+        if auto_analyze and prefill_url:
+            self._on_analyze_clicked()
 
     def apply_settings(self, settings: AppSettings) -> None:
         self._settings = settings
-        self._output_dir = settings.resolved_download_dir(get_default_download_dir())
+        self._output_dir = SettingsStore.resolve_base_download_dir(settings, self._platform)
         self._dest_lbl.setText(str(self._output_dir))
+        if self._analysis is not None and not self._filename_edited_manually:
+            self._refresh_filename_preview()
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._banner.apply_theme(palette)
         self._desc_box.apply_theme(palette)
         self._carousel_selector.apply_theme(palette)
+        self._playlist_selector.apply_theme(palette)
 
         self._back_btn.setIcon(get_ui_icon("back", palette.text_secondary, 14))
-        self._history_btn.setIcon(get_ui_icon("history", palette.text_secondary, 14))
-        self._settings_btn.setIcon(get_ui_icon("settings", palette.text_secondary, 14))
         self._paste_btn.setIcon(get_ui_icon("paste", palette.text_primary, 14))
         self._analyze_btn.setIcon(get_ui_icon("analyze", palette.accent_text, 14))
         self._browse_btn.setIcon(get_ui_icon("folder", palette.text_primary, 14))
         self._download_btn.setIcon(get_ui_icon("download", palette.accent_text, 15))
+        self._add_queue_btn.setIcon(get_ui_icon("queue", palette.text_primary, 14))
         self._cancel_btn.setIcon(get_ui_icon("cancel", palette.error, 14))
         self._open_file_btn.setIcon(get_ui_icon("open_file", palette.accent_text, 14))
         self._open_folder_btn.setIcon(get_ui_icon("folder", palette.text_primary, 14))
@@ -484,7 +584,7 @@ class PlatformPage(QWidget):
     # ------------------------------------------------------------------
     def _on_back_clicked(self) -> None:
         if self._download_worker and self._download_worker.isRunning():
-            self._banner.show_message("Cancel or wait for the active download before leaving this screen.", "warning")
+            self._banner.show_message("Cancel or wait for the active download before leaving.", "warning")
             return
         self.back_requested.emit()
 
@@ -498,9 +598,9 @@ class PlatformPage(QWidget):
         self._banner.hide()
 
     def _on_analyze_clicked(self) -> None:
-        if self._analyze_worker and self._analyze_worker.isRunning():
-            return
-        if self._download_worker and self._download_worker.isRunning():
+        if (self._analyze_worker and self._analyze_worker.isRunning()) or (
+            self._download_worker and self._download_worker.isRunning()
+        ):
             return
 
         raw = self._url_input.text().strip()
@@ -514,6 +614,7 @@ class PlatformPage(QWidget):
         self._analyze_btn.setEnabled(False)
         self._analyze_btn.setText("Analyzing...")
         self._download_btn.setEnabled(False)
+        self._add_queue_btn.setEnabled(False)
 
         self._analyze_worker = AnalyzeWorker(self._analyzer, validated.canonical_url, self._platform)
         self._analyze_worker.finished.connect(self._on_analysis_success)
@@ -531,6 +632,15 @@ class PlatformPage(QWidget):
         self._analyze_btn.setEnabled(True)
         self._analyze_btn.setText("Analyze")
         self._analysis = analysis
+        self._filename_edited_manually = False
+
+        self._link_db.record_analyzed_link(
+            url=analysis.canonical_url,
+            platform=analysis.platform,
+            title=analysis.title,
+            creator=analysis.creator,
+            availability_status="available",
+        )
 
         bg = self._palette.bg_elevated if self._palette else "#252830"
         border = self._palette.border if self._palette else "#2B2F39"
@@ -550,7 +660,7 @@ class PlatformPage(QWidget):
 
         self._duration_badge.setText(
             analysis.media_type.value.upper()
-            if analysis.media_type in (MediaType.IMAGE, MediaType.CAROUSEL)
+            if analysis.media_type in (MediaType.IMAGE, MediaType.CAROUSEL, MediaType.PLAYLIST)
             else analysis.duration_display
         )
 
@@ -625,9 +735,28 @@ class PlatformPage(QWidget):
     # ------------------------------------------------------------------
     def _populate_download_options(self, analysis: MediaAnalysis) -> None:
         self._carousel_selector.setVisible(False)
+        self._playlist_selector.setVisible(False)
         self._video_opts_row.setVisible(False)
         self._audio_opts_row.setVisible(False)
+        self._playlist_opts_row.setVisible(False)
         self._asset_note_lbl.setVisible(False)
+        self._filename_row.setVisible(True)
+        self._download_btn.setVisible(True)
+        self._add_queue_btn.setVisible(True)
+
+        if analysis.media_type == MediaType.PLAYLIST:
+            self._video_mode_btn.setVisible(False)
+            self._audio_mode_btn.setVisible(False)
+            self._filename_row.setVisible(False)
+            self._download_btn.setVisible(False)
+            self._playlist_selector.set_items(analysis.playlist_items)
+            self._playlist_selector.setVisible(True)
+            self._playlist_opts_row.setVisible(True)
+            self._pl_qual_combo.setCurrentText(
+                self._settings.default_video_quality if self._settings.default_video_quality in ("best", "1080p", "720p", "480p") else "1080p"
+            )
+            self._refresh_download_button()
+            return
 
         if analysis.media_type == MediaType.CAROUSEL:
             self._video_mode_btn.setVisible(False)
@@ -636,6 +765,7 @@ class PlatformPage(QWidget):
             self._carousel_selector.setVisible(True)
             self._asset_note_lbl.setText("Select which carousel items to download.")
             self._asset_note_lbl.setVisible(True)
+            self._refresh_filename_preview()
             self._refresh_download_button()
             return
 
@@ -649,10 +779,10 @@ class PlatformPage(QWidget):
                 )
                 self._est_size_badge.setText(f"Estimated Size: {self._selected_image.size_label}")
             self._asset_note_lbl.setVisible(True)
+            self._refresh_filename_preview()
             self._refresh_download_button()
             return
 
-        # Video or GIF with optional audio
         has_video = bool(analysis.video_options)
         has_audio = bool(analysis.audio_options)
         self._video_mode_btn.setVisible(has_video)
@@ -661,7 +791,6 @@ class PlatformPage(QWidget):
         self._populate_video_combos(analysis)
         self._populate_audio_combos(analysis)
 
-        # Honor default format preference if audio-only format is configured
         if self._settings.default_file_format in ("m4a", "mp3") and has_audio:
             self._audio_mode_btn.setChecked(True)
         elif has_video:
@@ -776,6 +905,8 @@ class PlatformPage(QWidget):
 
     def _on_video_codec_changed(self, chosen_codec: str) -> None:
         self._selected_video = self._codec_map.get(chosen_codec)
+        if not self._filename_edited_manually:
+            self._refresh_filename_preview()
         self._refresh_download_button()
 
     def _populate_audio_combos(self, analysis: MediaAnalysis) -> None:
@@ -826,28 +957,73 @@ class PlatformPage(QWidget):
 
     def _on_audio_qual_changed(self, chosen_qual: str) -> None:
         self._selected_audio = self._audio_opt_map.get(chosen_qual)
+        if not self._filename_edited_manually:
+            self._refresh_filename_preview()
         self._refresh_download_button()
 
     def _on_mode_switched(self) -> None:
         is_audio = self._audio_mode_btn.isChecked()
         self._video_opts_row.setVisible(not is_audio)
         self._audio_opts_row.setVisible(is_audio)
+        if not self._filename_edited_manually:
+            self._refresh_filename_preview()
         self._refresh_download_button()
 
-    def _on_carousel_selection_changed(self, _count: int) -> None:
-        self._refresh_download_button()
+    def _refresh_filename_preview(self) -> None:
+        if self._analysis is None:
+            return
+        res = ""
+        fmt = "mp4"
+        if self._analysis.media_type == MediaType.IMAGE and self._selected_image:
+            res = self._selected_image.resolution_label
+            fmt = self._selected_image.ext
+        elif self._audio_mode_btn.isChecked() and self._selected_audio:
+            res = f"{self._selected_audio.bitrate_kbps}kbps"
+            fmt = self._selected_audio.target_container
+        elif self._selected_video:
+            res = self._selected_video.resolution_label
+            fmt = "gif" if self._selected_video.convert_to_gif else self._selected_video.container
+
+        stem = SmartNamer.build_stem(
+            template=self._settings.naming_template,
+            analysis=self._analysis,
+            resolution=res,
+            file_format=fmt,
+            use_smart_naming=self._settings.smart_naming_enabled,
+        )
+        self._filename_input.setText(stem)
+
+    def _on_filename_manually_edited(self, _text: str) -> None:
+        self._filename_edited_manually = True
+
+    def _on_restore_original_name(self) -> None:
+        if self._analysis is None:
+            return
+        self._filename_edited_manually = False
+        self._filename_input.setText(sanitize_component(self._analysis.title, max_len=120, fallback="media"))
 
     def _refresh_download_button(self) -> None:
         running = bool(self._download_worker and self._download_worker.isRunning())
         if self._analysis is None:
             self._download_btn.setEnabled(False)
+            self._add_queue_btn.setEnabled(False)
             return
+
+        if self._analysis.media_type == MediaType.PLAYLIST:
+            sel = len(self._playlist_selector.selected_items())
+            self._est_size_badge.setText(f"Selected: {sel} video{'s' if sel != 1 else ''}")
+            self._add_queue_btn.setText(f"Queue Selected Videos ({sel})")
+            self._add_queue_btn.setEnabled(sel > 0 and not (self._playlist_worker and self._playlist_worker.isRunning()))
+            return
+
+        self._add_queue_btn.setText("Add to Queue")
 
         if self._analysis.media_type == MediaType.CAROUSEL:
             cnt = self._carousel_selector.selected_count()
             self._est_size_badge.setText(f"Selected: {cnt} item{'s' if cnt != 1 else ''}")
             self._download_btn.setText(f"Download Selected ({cnt})")
             self._download_btn.setEnabled(cnt > 0 and not running)
+            self._add_queue_btn.setEnabled(cnt > 0)
             return
 
         if self._analysis.media_type == MediaType.IMAGE:
@@ -855,6 +1031,7 @@ class PlatformPage(QWidget):
             self._est_size_badge.setText(f"Estimated Size: {size_txt}")
             self._download_btn.setText("Download Image")
             self._download_btn.setEnabled(self._selected_image is not None and not running)
+            self._add_queue_btn.setEnabled(self._selected_image is not None)
             return
 
         if self._audio_mode_btn.isChecked():
@@ -863,24 +1040,116 @@ class PlatformPage(QWidget):
                 self._est_size_badge.setText("Estimated Size: Unavailable")
                 self._download_btn.setText("Audio Unavailable")
                 self._download_btn.setEnabled(False)
+                self._add_queue_btn.setEnabled(False)
             else:
                 self._est_size_badge.setText(f"Estimated Size: {a.size_label}")
                 self._download_btn.setText(f"Download {a.target_container.upper()} · {a.bitrate_kbps} kbps")
                 self._download_btn.setEnabled(not running)
+                self._add_queue_btn.setEnabled(True)
         else:
             v = self._selected_video
             if v is None:
                 self._est_size_badge.setText("Estimated Size: Unavailable")
                 self._download_btn.setText("Format Unavailable")
                 self._download_btn.setEnabled(False)
+                self._add_queue_btn.setEnabled(False)
             else:
                 self._est_size_badge.setText(f"Estimated Size: {v.size_label}")
                 self._download_btn.setText(f"Download {v.container.upper()} · {v.resolution_label}")
                 self._download_btn.setEnabled(not running)
+                self._add_queue_btn.setEnabled(True)
 
     # ------------------------------------------------------------------
-    # Download Execution & Progress
+    # Build Request & Execute Download / Queue
     # ------------------------------------------------------------------
+    def _build_current_request(self) -> DownloadRequest | None:
+        if self._analysis is None:
+            return None
+        custom_stem = sanitize_component(self._filename_input.text(), max_len=140, fallback="") or None
+
+        if self._analysis.media_type == MediaType.CAROUSEL:
+            raw_req = DownloadRequest(
+                analysis=self._analysis,
+                mode="carousel",
+                output_dir=self._output_dir,
+                carousel_items=[it for it in self._analysis.carousel_items if it.selected],
+                custom_filename_stem=custom_stem,
+            )
+        elif self._analysis.media_type == MediaType.IMAGE:
+            raw_req = DownloadRequest(
+                analysis=self._analysis,
+                mode="image",
+                output_dir=self._output_dir,
+                image_option=self._selected_image,
+                custom_filename_stem=custom_stem,
+            )
+        elif self._audio_mode_btn.isChecked():
+            raw_req = DownloadRequest(
+                analysis=self._analysis,
+                mode="audio",
+                output_dir=self._output_dir,
+                audio_option=self._selected_audio,
+                custom_filename_stem=custom_stem,
+            )
+        else:
+            raw_req = DownloadRequest(
+                analysis=self._analysis,
+                mode="video",
+                output_dir=self._output_dir,
+                video_option=self._selected_video,
+                custom_filename_stem=custom_stem,
+            )
+        return self._queue.prepare_request(raw_req)
+
+    def _on_add_to_queue_clicked(self) -> None:
+        if self._analysis is None:
+            return
+
+        if self._analysis.media_type == MediaType.PLAYLIST:
+            selected = self._playlist_selector.selected_items()
+            if not selected:
+                return
+            fmt_txt = self._pl_fmt_combo.currentText()
+            fmt_pref = "mp3" if "MP3" in fmt_txt else ("m4a" if "M4A" in fmt_txt else ("webm" if "WebM" in fmt_txt else "mp4"))
+            qual_pref = self._pl_qual_combo.currentText()
+
+            self._add_queue_btn.setEnabled(False)
+            self._add_queue_btn.setText("Preparing playlist...")
+            self._banner.show_message(f"Resolving {len(selected)} playlist video(s)...", "info")
+
+            self._playlist_worker = _PlaylistResolveWorker(
+                self._analyzer,
+                selected,
+                qual_pref,
+                fmt_pref,
+                self._output_dir,
+            )
+            self._playlist_worker.progress.connect(
+                lambda i, tot, t: self._banner.show_message(f"Resolving playlist ({i}/{tot}): {t}", "info")
+            )
+            self._playlist_worker.finished_requests.connect(self._on_playlist_resolved)
+            self._playlist_worker.start()
+            return
+
+        req = self._build_current_request()
+        if req is None:
+            return
+        self._queue.enqueue(req)
+        self._link_db.update_download_status(self._analysis.canonical_url, "queued")
+        self._banner.show_message("Added to Download Queue.", "success")
+
+    def _on_playlist_resolved(self, requests: list[DownloadRequest], errors: list[str]) -> None:
+        self._refresh_download_button()
+        if requests:
+            self._queue.enqueue_batch(requests)
+            msg = f"Queued {len(requests)} playlist video(s)."
+            if errors:
+                msg += f" ({len(errors)} skipped/unavailable)"
+            self._banner.show_message(msg, "success")
+            self.open_queue.emit()
+        else:
+            self._banner.show_message(errors[0] if errors else "No playlist videos could be queued.", "error")
+
     def _on_browse_clicked(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Choose Download Folder", str(self._output_dir))
         if chosen:
@@ -898,44 +1167,18 @@ class PlatformPage(QWidget):
         self._codec_combo.setEnabled(not locked)
         self._audio_fmt_combo.setEnabled(not locked)
         self._audio_qual_combo.setEnabled(not locked)
+        self._filename_input.setEnabled(not locked)
+        self._restore_name_btn.setEnabled(not locked)
         self._browse_btn.setEnabled(not locked)
         self._download_btn.setEnabled(not locked)
         self._carousel_selector.setEnabled(not locked)
 
     def _on_download_clicked(self) -> None:
-        if self._analysis is None:
+        if self._analysis is None or (self._download_worker and self._download_worker.isRunning()):
             return
-        if self._download_worker and self._download_worker.isRunning():
+        req = self._build_current_request()
+        if req is None:
             return
-
-        if self._analysis.media_type == MediaType.CAROUSEL:
-            req = DownloadRequest(
-                analysis=self._analysis,
-                mode="carousel",
-                output_dir=self._output_dir,
-                carousel_items=[it for it in self._analysis.carousel_items if it.selected],
-            )
-        elif self._analysis.media_type == MediaType.IMAGE:
-            req = DownloadRequest(
-                analysis=self._analysis,
-                mode="image",
-                output_dir=self._output_dir,
-                image_option=self._selected_image,
-            )
-        elif self._audio_mode_btn.isChecked():
-            req = DownloadRequest(
-                analysis=self._analysis,
-                mode="audio",
-                output_dir=self._output_dir,
-                audio_option=self._selected_audio,
-            )
-        else:
-            req = DownloadRequest(
-                analysis=self._analysis,
-                mode="video",
-                output_dir=self._output_dir,
-                video_option=self._selected_video,
-            )
 
         self._banner.hide()
         self._last_result = None
@@ -952,7 +1195,11 @@ class PlatformPage(QWidget):
         self._cancel_btn.setEnabled(True)
         self._anim_timer.start()
 
-        self._download_worker = DownloadWorker(self._downloader, req)
+        self._download_worker = DownloadWorker(
+            self._downloader,
+            req,
+            rate_limit_provider=self._settings.bandwidth_limit_bps,
+        )
         self._download_worker.progress.connect(self._on_download_progress)
         self._download_worker.finished.connect(self._on_download_finished)
         self._download_worker.start()
@@ -1008,6 +1255,7 @@ class PlatformPage(QWidget):
             self._banner.show_message("Download finished successfully.", "success")
 
             if self._analysis is not None:
+                self._link_db.update_download_status(self._analysis.canonical_url, "downloaded")
                 self.download_completed.emit(self._analysis, result)
 
             if self._settings.auto_open_folder:
@@ -1026,6 +1274,9 @@ class PlatformPage(QWidget):
             err = result.error_message or "Download failed."
             self._telemetry_lbl.setText(err)
             self._banner.show_message(err, "error")
+            if self._analysis is not None:
+                self._link_db.update_download_status(self._analysis.canonical_url, "failed")
+                self.download_failed.emit(self._analysis, result)
 
     def _on_open_file(self) -> None:
         if self._last_result and self._last_result.output_file:

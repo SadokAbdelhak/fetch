@@ -1,4 +1,4 @@
-"""Typed domain models across platforms, formats, settings, and download history."""
+"""Extended typed domain models for FETCH."""
 
 from __future__ import annotations
 
@@ -27,6 +27,17 @@ class PlatformId(str, Enum):
             PlatformId.REDDIT: "Reddit",
         }[self]
 
+    @property
+    def folder_name(self) -> str:
+        return {
+            PlatformId.YOUTUBE: "YouTube",
+            PlatformId.TIKTOK: "TikTok",
+            PlatformId.INSTAGRAM: "Instagram",
+            PlatformId.TWITTER: "X",
+            PlatformId.FACEBOOK: "Facebook",
+            PlatformId.REDDIT: "Reddit",
+        }[self]
+
 
 class MediaType(str, Enum):
     VIDEO = "video"
@@ -34,10 +45,10 @@ class MediaType(str, Enum):
     IMAGE = "image"
     GIF = "gif"
     CAROUSEL = "carousel"
+    PLAYLIST = "playlist"
 
 
 def format_bytes(num_bytes: int | float | None, *, approximate: bool = False) -> str:
-    """Format byte counts into readable units (e.g. '42.6 MB')."""
     if num_bytes is None or num_bytes <= 0:
         return "Unknown size"
     prefix = "~" if approximate else ""
@@ -52,7 +63,6 @@ def format_bytes(num_bytes: int | float | None, *, approximate: bool = False) ->
 
 
 def format_duration(seconds: int | float | None) -> str:
-    """Format seconds as HH:MM:SS or MM:SS."""
     if seconds is None or seconds < 0:
         return "--:--"
     total = int(round(seconds))
@@ -77,8 +87,6 @@ def format_speed(bytes_per_sec: float | None) -> str:
 
 @dataclass(frozen=True)
 class DependencyStatus:
-    """Runtime status of yt-dlp, FFmpeg, and FFprobe."""
-
     yt_dlp_available: bool
     yt_dlp_version: str | None
     ffmpeg_available: bool
@@ -95,17 +103,17 @@ class DependencyStatus:
         if not self.yt_dlp_available:
             issues.append("yt-dlp is not installed")
         if not self.ffmpeg_available:
-            issues.append("FFmpeg was not found (needed for stream merging and audio/GIF conversion)")
+            issues.append("FFmpeg was not found (needed for stream merging and media tools)")
+        if not self.ffprobe_available:
+            issues.append("FFprobe was not found (needed for Media Inspector)")
         return "; ".join(issues) if issues else "All dependencies ready"
 
 
 @dataclass(frozen=True)
 class VideoFormatOption:
-    """Selectable video stream option (paired with compatible audio when separate)."""
-
     format_id: str
     audio_format_id: str | None
-    container: str  # "mp4", "webm", "gif"
+    container: str
     height: int
     width: int | None
     fps: int | None
@@ -122,7 +130,7 @@ class VideoFormatOption:
     compatibility_rank: int
     tbr_kbps: float | None = None
     is_watermarked: bool = False
-    variant_note: str = ""  # e.g., "Watermark-Free", "With Watermark", "HD", "SD", "GIF"
+    variant_note: str = ""
     convert_to_gif: bool = False
 
     @property
@@ -138,8 +146,6 @@ class VideoFormatOption:
 
 @dataclass(frozen=True)
 class AudioFormatOption:
-    """Selectable audio-only download option."""
-
     target_container: Literal["m4a", "mp3"]
     source_format_id: str
     source_codec: str
@@ -157,10 +163,8 @@ class AudioFormatOption:
 
 @dataclass(frozen=True)
 class ImageOption:
-    """Direct downloadable image or animated GIF asset."""
-
     url: str
-    ext: str  # "jpg", "png", "webp", "gif"
+    ext: str
     width: int | None = None
     height: int | None = None
     estimated_bytes: int | None = None
@@ -177,10 +181,25 @@ class ImageOption:
         return format_bytes(self.estimated_bytes, approximate=False)
 
 
+@dataclass(frozen=True)
+class ThumbnailInfo:
+    """Available thumbnail asset extracted from a platform post or video."""
+
+    url: str
+    width: int | None = None
+    height: int | None = None
+    ext: str = "jpg"
+    label: str = ""
+
+    @property
+    def dimensions_label(self) -> str:
+        if self.width and self.height:
+            return f"{self.width} × {self.height}"
+        return "Original size"
+
+
 @dataclass
 class CarouselItem:
-    """Single slide within a multi-item post (e.g. Instagram carousel or Reddit gallery)."""
-
     index: int
     item_id: str
     media_type: MediaType
@@ -205,9 +224,23 @@ class CarouselItem:
 
 
 @dataclass
-class MediaAnalysis:
-    """Unified platform-adapted media analysis returned by any platform adapter."""
+class PlaylistVideoItem:
+    """Single entry in a YouTube playlist."""
 
+    index: int
+    video_id: str
+    title: str
+    url: str
+    creator: str = ""
+    duration_seconds: int | None = None
+    thumbnail_url: str | None = None
+    estimated_bytes: int | None = None
+    selected: bool = True
+    is_unavailable: bool = False
+
+
+@dataclass
+class MediaAnalysis:
     platform: PlatformId
     media_id: str
     canonical_url: str
@@ -216,9 +249,11 @@ class MediaAnalysis:
     creator: str
     creator_handle: str | None = None
     duration_seconds: int | None = None
+    upload_date_raw: str | None = None
     upload_date_display: str = "Unknown date"
     description: str = ""
     thumbnail_url: str | None = None
+    thumbnails: list[ThumbnailInfo] = field(default_factory=list)
     has_hdr: bool = False
     hdr_labels: list[str] = field(default_factory=list)
     available_resolutions: list[str] = field(default_factory=list)
@@ -229,6 +264,7 @@ class MediaAnalysis:
     audio_options: list[AudioFormatOption] = field(default_factory=list)
     image_options: list[ImageOption] = field(default_factory=list)
     carousel_items: list[CarouselItem] = field(default_factory=list)
+    playlist_items: list[PlaylistVideoItem] = field(default_factory=list)
     extra_metadata: dict[str, str] = field(default_factory=dict)
     is_live: bool = False
     has_watermark_free_option: bool = False
@@ -244,8 +280,6 @@ class MediaAnalysis:
 
 @dataclass(frozen=True)
 class DownloadRequest:
-    """User-configured download job."""
-
     analysis: MediaAnalysis
     mode: Literal["video", "audio", "image", "carousel"]
     output_dir: Path
@@ -253,13 +287,15 @@ class DownloadRequest:
     audio_option: AudioFormatOption | None = None
     image_option: ImageOption | None = None
     carousel_items: list[CarouselItem] = field(default_factory=list)
+    custom_filename_stem: str | None = None
+    use_smart_naming: bool = True
+    use_auto_organizer: bool = True
+    resumable: bool = True
 
 
 @dataclass(frozen=True)
 class DownloadProgress:
-    """Real-time progress snapshot emitted during a download."""
-
-    stage: Literal["preparing", "downloading", "merging", "converting", "finished", "cancelled", "error"]
+    stage: Literal["preparing", "downloading", "merging", "converting", "paused", "finished", "cancelled", "error"]
     percent: float
     downloaded_bytes: int | None = None
     total_bytes: int | None = None
@@ -270,40 +306,84 @@ class DownloadProgress:
 
 @dataclass(frozen=True)
 class DownloadResult:
-    """Outcome of a completed, cancelled, or failed download."""
-
     success: bool
     cancelled: bool = False
+    paused: bool = False
     output_file: Path | None = None
     output_files: list[Path] = field(default_factory=list)
     output_dir: Path | None = None
     format_label: str = ""
     file_size_bytes: int | None = None
     error_message: str | None = None
+    is_transient_network_error: bool = False
+
+
+class QueueStatus(str, Enum):
+    QUEUED = "queued"
+    DOWNLOADING = "downloading"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class QueueItem:
+    id: str
+    request: DownloadRequest
+    status: QueueStatus = QueueStatus.QUEUED
+    percent: float = 0.0
+    downloaded_bytes: int | None = None
+    total_bytes: int | None = None
+    speed_bps: float | None = None
+    eta_seconds: int | None = None
+    status_text: str = "Queued"
+    error_message: str | None = None
+    is_transient_error: bool = False
+    retry_count: int = 0
+    output_file: Path | None = None
+    format_label: str = ""
+    file_size_bytes: int | None = None
+    batch_id: str | None = None
 
 
 @dataclass
 class AppSettings:
-    """User preferences persisted in SQLite."""
+    """Portable user preferences stored in data/settings.json."""
 
     theme: str = "claude"
     download_dir: str = ""
-    default_video_quality: str = "1080p"  # "best", "2160p", "1440p", "1080p", "720p", "480p"
-    default_file_format: str = "mp4"  # "mp4", "webm", "m4a", "mp3"
+    platform_dirs: dict[str, str] = field(default_factory=dict)
+    default_video_quality: str = "1080p"
+    default_file_format: str = "mp4"
     auto_open_folder: bool = False
 
-    def resolved_download_dir(self, fallback: Path) -> Path:
-        if self.download_dir:
-            candidate = Path(self.download_dir)
-            if candidate.exists() and candidate.is_dir():
-                return candidate
-        return fallback
+    # Queue & Network
+    max_concurrent_downloads: int = 2
+    bandwidth_limit_enabled: bool = False
+    bandwidth_limit_value: float = 5.0
+    bandwidth_limit_unit: Literal["KB/s", "MB/s"] = "MB/s"
+
+    # Smart File Naming & Auto Organizer
+    smart_naming_enabled: bool = False
+    naming_template: str = "{platform}_{creator}_{title}_{resolution}"
+    auto_organize_enabled: bool = False
+    organize_mode: Literal["platform", "creator", "media_type", "download_date", "custom"] = "platform"
+    organize_custom_rule: str = "{platform}/{creator}"
+
+    # Link Management & Notifications
+    clipboard_monitoring_enabled: bool = True
+    desktop_notifications_enabled: bool = True
+
+    def bandwidth_limit_bps(self) -> int | None:
+        if not self.bandwidth_limit_enabled or self.bandwidth_limit_value <= 0:
+            return None
+        mult = 1024 * 1024 if self.bandwidth_limit_unit == "MB/s" else 1024
+        return max(1024, int(self.bandwidth_limit_value * mult))
 
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """Download history entry persisted in SQLite."""
-
     id: int
     platform: PlatformId
     title: str
@@ -313,3 +393,26 @@ class HistoryEntry:
     file_size_bytes: int | None
     format_label: str
     downloaded_at: str
+
+
+@dataclass(frozen=True)
+class LinkHistoryEntry:
+    id: int
+    url: str
+    platform: PlatformId
+    title: str
+    creator: str
+    analyzed_at: str
+    download_status: str  # "analyzed", "queued", "downloaded", "failed"
+    availability_status: str  # "unchecked", "available", "unavailable", "network_error", "invalid"
+
+
+@dataclass(frozen=True)
+class NotificationItem:
+    id: str
+    title: str
+    message: str
+    level: Literal["info", "success", "warning", "error"]
+    created_at: str
+    file_path: str | None = None
+    read: bool = False

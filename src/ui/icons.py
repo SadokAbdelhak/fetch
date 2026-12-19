@@ -235,6 +235,100 @@ def get_ui_icon(name: str, color_hex: str, size: int = 16) -> QIcon:
     elif name == "chevron_up":
         p.drawLine(QPointF(s * 0.26, s * 0.62), QPointF(s * 0.50, s * 0.38))
         p.drawLine(QPointF(s * 0.50, s * 0.38), QPointF(s * 0.74, s * 0.62))
+    elif name == "home":
+        poly = QPainterPath()
+        poly.moveTo(s * 0.16, s * 0.48)
+        poly.lineTo(s * 0.50, s * 0.18)
+        poly.lineTo(s * 0.84, s * 0.48)
+        p.drawPath(poly)
+        p.drawRoundedRect(QRectF(s * 0.25, s * 0.46, s * 0.50, s * 0.36), 2, 2)
+    elif name == "queue":
+        p.drawLine(QPointF(s * 0.20, s * 0.30), QPointF(s * 0.80, s * 0.30))
+        p.drawLine(QPointF(s * 0.20, s * 0.52), QPointF(s * 0.80, s * 0.52))
+        p.drawLine(QPointF(s * 0.20, s * 0.74), QPointF(s * 0.62, s * 0.74))
+    elif name == "batch":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.22, s * 0.50, s * 0.50), 2, 2)
+        p.drawLine(QPointF(s * 0.34, s * 0.82), QPointF(s * 0.82, s * 0.82))
+        p.drawLine(QPointF(s * 0.82, s * 0.34), QPointF(s * 0.82, s * 0.82))
+    elif name == "link":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.36, s * 0.42, s * 0.28), 3, 3)
+        p.drawRoundedRect(QRectF(s * 0.42, s * 0.36, s * 0.42, s * 0.28), 3, 3)
+    elif name == "convert":
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 20 * 16, 140 * 16)
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 200 * 16, 140 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.24), QPointF(s * 0.76, s * 0.40))
+        p.drawLine(QPointF(s * 0.28, s * 0.76), QPointF(s * 0.24, s * 0.60))
+    elif name == "inspect":
+        p.drawRoundedRect(QRectF(s * 0.20, s * 0.16, s * 0.60, s * 0.68), 3, 3)
+        p.drawLine(QPointF(s * 0.50, s * 0.44), QPointF(s * 0.50, s * 0.68))
+        p.drawPoint(QPointF(s * 0.50, s * 0.32))
+    elif name == "thumbnail":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.22, s * 0.68, s * 0.56), 3, 3)
+        p.drawEllipse(QPointF(s * 0.36, s * 0.40), s * 0.06, s * 0.06)
+        p.drawLine(QPointF(s * 0.22, s * 0.72), QPointF(s * 0.46, s * 0.52))
+        p.drawLine(QPointF(s * 0.46, s * 0.52), QPointF(s * 0.76, s * 0.72))
+    elif name == "trim":
+        p.drawEllipse(QPointF(s * 0.30, s * 0.72), s * 0.12, s * 0.12)
+        p.drawEllipse(QPointF(s * 0.70, s * 0.72), s * 0.12, s * 0.12)
+        p.drawLine(QPointF(s * 0.36, s * 0.60), QPointF(s * 0.70, s * 0.22))
+        p.drawLine(QPointF(s * 0.64, s * 0.60), QPointF(s * 0.30, s * 0.22))
+    elif name == "compress":
+        p.drawLine(QPointF(s * 0.22, s * 0.22), QPointF(s * 0.44, s * 0.44))
+        p.drawLine(QPointF(s * 0.78, s * 0.78), QPointF(s * 0.56, s * 0.56))
+        p.drawLine(QPointF(s * 0.44, s * 0.26), QPointF(s * 0.44, s * 0.44))
+        p.drawLine(QPointF(s * 0.26, s * 0.44), QPointF(s * 0.44, s * 0.44))
+        p.drawLine(QPointF(s * 0.56, s * 0.74), QPointF(s * 0.56, s * 0.56))
+        p.drawLine(QPointF(s * 0.74, s * 0.56), QPointF(s * 0.56, s * 0.56))
+    elif name == "duplicate":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.18, s * 0.46, s * 0.46), 2, 2)
+        p.drawRoundedRect(QRectF(s * 0.36, s * 0.36, s * 0.46, s * 0.46), 2, 2)
+    elif name == "bell":
+        p.drawArc(QRectF(s * 0.26, s * 0.20, s * 0.48, s * 0.52), 0, 180 * 16)
+        p.drawLine(QPointF(s * 0.20, s * 0.68), QPointF(s * 0.80, s * 0.68))
+        p.drawLine(QPointF(s * 0.26, s * 0.46), QPointF(s * 0.24, s * 0.68))
+        p.drawLine(QPointF(s * 0.74, s * 0.46), QPointF(s * 0.76, s * 0.68))
+        p.drawArc(QRectF(s * 0.40, s * 0.68, s * 0.20, s * 0.14), 180 * 16, 180 * 16)
+    elif name == "pause":
+        p.drawLine(QPointF(s * 0.36, s * 0.24), QPointF(s * 0.36, s * 0.76))
+        p.drawLine(QPointF(s * 0.64, s * 0.24), QPointF(s * 0.64, s * 0.76))
+    elif name == "play":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        tri = QPainterPath()
+        tri.moveTo(s * 0.34, s * 0.24)
+        tri.lineTo(s * 0.34, s * 0.76)
+        tri.lineTo(s * 0.74, s * 0.50)
+        tri.closeSubpath()
+        p.drawPath(tri)
+    elif name == "up":
+        p.drawLine(QPointF(s * 0.50, s * 0.76), QPointF(s * 0.50, s * 0.24))
+        p.drawLine(QPointF(s * 0.30, s * 0.44), QPointF(s * 0.50, s * 0.24))
+        p.drawLine(QPointF(s * 0.70, s * 0.44), QPointF(s * 0.50, s * 0.24))
+    elif name == "down":
+        p.drawLine(QPointF(s * 0.50, s * 0.24), QPointF(s * 0.50, s * 0.76))
+        p.drawLine(QPointF(s * 0.30, s * 0.56), QPointF(s * 0.50, s * 0.76))
+        p.drawLine(QPointF(s * 0.70, s * 0.56), QPointF(s * 0.50, s * 0.76))
+    elif name == "copy":
+        p.drawRoundedRect(QRectF(s * 0.32, s * 0.32, s * 0.48, s * 0.52), 2, 2)
+        p.drawLine(QPointF(s * 0.20, s * 0.62), QPointF(s * 0.20, s * 0.20))
+        p.drawLine(QPointF(s * 0.20, s * 0.20), QPointF(s * 0.62, s * 0.20))
+    elif name == "palette":
+        p.drawEllipse(QPointF(s * 0.50, s * 0.50), s * 0.32, s * 0.32)
+        p.drawEllipse(QPointF(s * 0.38, s * 0.42), s * 0.05, s * 0.05)
+        p.drawEllipse(QPointF(s * 0.54, s * 0.36), s * 0.05, s * 0.05)
+        p.drawEllipse(QPointF(s * 0.62, s * 0.52), s * 0.05, s * 0.05)
+    elif name == "storage":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.22, s * 0.64, s * 0.24), 2, 2)
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.54, s * 0.64, s * 0.24), 2, 2)
+        p.drawPoint(QPointF(s * 0.30, s * 0.34))
+        p.drawPoint(QPointF(s * 0.30, s * 0.66))
+    elif name == "sync":
+        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 30 * 16, 130 * 16)
+        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 210 * 16, 130 * 16)
+        p.drawLine(QPointF(s * 0.72, s * 0.22), QPointF(s * 0.77, s * 0.40))
+        p.drawLine(QPointF(s * 0.77, s * 0.40), QPointF(s * 0.60, s * 0.39))
+        p.drawLine(QPointF(s * 0.28, s * 0.78), QPointF(s * 0.23, s * 0.60))
+        p.drawLine(QPointF(s * 0.23, s * 0.60), QPointF(s * 0.40, s * 0.61))
 
     p.end()
     return QIcon(pm)

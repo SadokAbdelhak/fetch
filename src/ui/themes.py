@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
+
+from src.config import get_cache_dir
+
 
 @dataclass(frozen=True)
 class ThemePalette:
@@ -182,8 +187,54 @@ def get_theme(theme_id: str) -> ThemePalette:
     return THEMES.get(theme_id, THEMES["claude"])
 
 
+def _ensure_qss_control_icons(t: ThemePalette) -> dict[str, str]:
+    """Generate crisp theme-colored PNG arrows & checkmarks for Qt QSS subcontrols."""
+    sig = f"{t.id}_{t.text_secondary.strip('#')}_{t.accent_text.strip('#')}"
+    out_dir = get_cache_dir() / "qss_icons" / sig
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    paths: dict[str, str] = {}
+    specs = {
+        "up": (t.text_secondary, 24),
+        "down": (t.text_secondary, 24),
+        "check": (t.accent_text, 24),
+    }
+
+    for kind, (color_hex, s) in specs.items():
+        target = out_dir / f"{kind}.png"
+        if not target.exists():
+            img = QImage(s, s, QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pen = QPen(
+                QColor(color_hex),
+                2.6,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if kind == "up":
+                p.drawLine(QPointF(s * 0.24, s * 0.64), QPointF(s * 0.50, s * 0.34))
+                p.drawLine(QPointF(s * 0.50, s * 0.34), QPointF(s * 0.76, s * 0.64))
+            elif kind == "down":
+                p.drawLine(QPointF(s * 0.24, s * 0.36), QPointF(s * 0.50, s * 0.66))
+                p.drawLine(QPointF(s * 0.50, s * 0.66), QPointF(s * 0.76, s * 0.36))
+            else:  # check
+                p.drawLine(QPointF(s * 0.22, s * 0.52), QPointF(s * 0.43, s * 0.73))
+                p.drawLine(QPointF(s * 0.43, s * 0.73), QPointF(s * 0.78, s * 0.28))
+            p.end()
+            img.save(str(target), "PNG")
+        paths[kind] = target.resolve().as_posix()
+
+    return paths
+
+
 def build_stylesheet(t: ThemePalette) -> str:
     """Generate a cohesive QSS stylesheet for all screens and widgets."""
+    icons = _ensure_qss_control_icons(t)
     return f"""
     QMainWindow, QWidget#AppRoot, QScrollArea, QWidget#ScrollContent {{
         background-color: {t.bg_app};
@@ -380,7 +431,7 @@ def build_stylesheet(t: ThemePalette) -> str:
         color: {t.text_primary};
         border: 1px solid {t.border};
         border-radius: 7px;
-        padding: 6px 10px;
+        padding: 6px 28px 6px 10px;
         min-height: 20px;
         font-size: 13px;
     }}
@@ -388,8 +439,16 @@ def build_stylesheet(t: ThemePalette) -> str:
         border-color: {t.border_strong};
     }}
     QComboBox::drop-down {{
-        border: none;
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
         width: 24px;
+        border: none;
+        background: transparent;
+    }}
+    QComboBox::down-arrow {{
+        image: url("{icons['down']}");
+        width: 11px;
+        height: 11px;
     }}
     QComboBox QAbstractItemView {{
         background-color: {t.bg_card};
@@ -437,5 +496,117 @@ def build_stylesheet(t: ThemePalette) -> str:
     QCheckBox::indicator:checked {{
         background-color: {t.accent};
         border-color: {t.accent};
+        image: url("{icons['check']}");
+    }}
+
+    /* Sidebar */
+    QFrame#Sidebar {{
+        background-color: {t.bg_surface};
+        border-right: 1px solid {t.border};
+    }}
+    QLabel#SidebarSection {{
+        color: {t.text_muted};
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.8px;
+        padding: 8px 10px 3px 10px;
+    }}
+    QPushButton[nav="true"] {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        color: {t.text_secondary};
+        text-align: left;
+        padding: 7px 10px;
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    QPushButton[nav="true"]:hover {{
+        background-color: {t.bg_hover};
+        color: {t.text_primary};
+    }}
+    QPushButton[nav="true"][active="true"] {{
+        background-color: {t.accent_soft};
+        color: {t.accent};
+        border: 1px solid {t.border};
+        font-weight: 600;
+    }}
+
+    /* Drop Zone */
+    QFrame[dropzone="true"] {{
+        background-color: {t.bg_surface};
+        border: 1.5px dashed {t.border_strong};
+        border-radius: 10px;
+    }}
+    QFrame[dropzone="true"][dragover="true"] {{
+        background-color: {t.accent_soft};
+        border: 1.5px dashed {t.accent};
+    }}
+
+    /* Inputs & Sliders */
+    QSpinBox, QDoubleSpinBox {{
+        background-color: {t.bg_input};
+        color: {t.text_primary};
+        border: 1px solid {t.border};
+        border-radius: 7px;
+        padding: 5px 26px 5px 10px;
+        min-height: 22px;
+        font-size: 13px;
+    }}
+    QSpinBox:hover, QDoubleSpinBox:hover, QSpinBox:focus, QDoubleSpinBox:focus {{
+        border-color: {t.border_strong};
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button {{
+        subcontrol-origin: border;
+        subcontrol-position: top right;
+        width: 22px;
+        border: none;
+        border-left: 1px solid {t.border};
+        border-top-right-radius: 7px;
+        background-color: {t.bg_surface};
+    }}
+    QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {{
+        background-color: {t.bg_hover};
+    }}
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        subcontrol-origin: border;
+        subcontrol-position: bottom right;
+        width: 22px;
+        border: none;
+        border-left: 1px solid {t.border};
+        border-top: 1px solid {t.border};
+        border-bottom-right-radius: 7px;
+        background-color: {t.bg_surface};
+    }}
+    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+        background-color: {t.bg_hover};
+    }}
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+        image: url("{icons['up']}");
+        width: 10px;
+        height: 10px;
+    }}
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+        image: url("{icons['down']}");
+        width: 10px;
+        height: 10px;
+    }}
+    QSlider::groove:horizontal {{
+        background: {t.bg_elevated};
+        border: 1px solid {t.border};
+        height: 6px;
+        border-radius: 3px;
+    }}
+    QSlider::sub-page:horizontal {{
+        background: {t.accent};
+        border-radius: 3px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {t.accent};
+        border: 2px solid {t.bg_card};
+        width: 14px;
+        height: 14px;
+        margin: -5px 0;
+        border-radius: 7px;
     }}
     """

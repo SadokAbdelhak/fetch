@@ -14,6 +14,7 @@ from src.core.models import (
     AudioFormatOption,
     MediaAnalysis,
     PlatformId,
+    ThumbnailInfo,
     VideoFormatOption,
 )
 from src.core.platform_detector import ValidatedPlatformUrl
@@ -83,6 +84,35 @@ def format_upload_date(raw_date: str | None, timestamp: int | float | None = Non
         except (OSError, OverflowError, ValueError):
             pass
     return "Unknown date"
+
+
+def extract_thumbnails_from_info(info: dict[str, Any]) -> list[ThumbnailInfo]:
+    """Extract real available thumbnail resolutions without upscaling or inventing sizes."""
+    raw = info.get("thumbnails") or []
+    seen_urls: set[str] = set()
+    items: list[ThumbnailInfo] = []
+
+    for thumb in raw:
+        if not isinstance(thumb, dict):
+            continue
+        url = str(thumb.get("url") or "").strip()
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        w = int(thumb["width"]) if isinstance(thumb.get("width"), (int, float)) and thumb["width"] > 0 else None
+        h = int(thumb["height"]) if isinstance(thumb.get("height"), (int, float)) and thumb["height"] > 0 else None
+        ext = "webp" if ".webp" in url.lower() else ("png" if ".png" in url.lower() else "jpg")
+        label = f"{w}×{h}" if (w and h) else str(thumb.get("id") or ext.upper())
+        items.append(ThumbnailInfo(url=url, width=w, height=h, ext=ext, label=label))
+
+    fallback = info.get("thumbnail")
+    if fallback and str(fallback) not in seen_urls:
+        u = str(fallback)
+        ext = "webp" if ".webp" in u.lower() else ("png" if ".png" in u.lower() else "jpg")
+        items.append(ThumbnailInfo(url=u, ext=ext, label="Default"))
+
+    items.sort(key=lambda t: ((t.width or 0) * (t.height or 0), 0 if t.ext == "webp" else 1), reverse=True)
+    return items
 
 
 def pick_thumbnail_url(info: dict[str, Any]) -> str | None:

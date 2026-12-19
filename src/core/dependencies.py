@@ -13,17 +13,21 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.config import APP_VERSION
+from src.config import APP_VERSION, get_tools_dir
 from src.core.models import DependencyStatus
 
 logger = logging.getLogger(__name__)
 
 
 def _find_binary(name: str) -> str | None:
-    """Locate an executable in a bundled PyInstaller archive, on PATH, or in common folders."""
+    """Locate an executable in portable tools/, PyInstaller bundle, PATH, or common folders."""
     exe_name = f"{name}.exe" if (os.name == "nt" and not name.endswith(".exe")) else name
+    stem = name.replace(".exe", "")
 
-    bundle_dirs: list[Path] = []
+    bundle_dirs: list[Path] = [
+        get_tools_dir() / stem,
+        get_tools_dir(),
+    ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         bundle_dirs.append(Path(meipass))

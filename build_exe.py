@@ -1,12 +1,22 @@
-"""Build a self-contained standalone executable ('dist/Youtube Whisperer.exe').
+"""Build portable FETCH Windows distribution (`dist/FETCH/FETCH.exe`).
 
-Bundles Python, PySide6-Essentials, Pillow, yt-dlp, app icon,
-and FFmpeg/FFprobe binaries into a single portable Windows executable.
+Creates the self-contained Portable Mode folder structure:
+  dist/FETCH/
+    FETCH.exe
+    downloads/
+    data/
+      cache/
+      logs/
+    tools/
+      ffmpeg/ffmpeg.exe
+      ffprobe/ffprobe.exe
+    README.txt
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,11 +28,10 @@ from src.core.dependencies import check_dependencies
 ROOT = Path(__file__).resolve().parent
 ASSETS_DIR = ROOT / "assets"
 ICON_PATH = ASSETS_DIR / "youtube_whisperer.ico"
-EXE_NAME = "Youtube Whisperer"
+EXE_NAME = "FETCH"
 
 
 def generate_app_icon(icon_path: Path = ICON_PATH) -> Path:
-    """Create a crisp multi-resolution Windows .ico file."""
     icon_path.parent.mkdir(parents=True, exist_ok=True)
     size = 512
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -76,15 +85,13 @@ def build() -> int:
         str(icon),
         "--add-data",
         f"{icon}{sep}assets",
-        "--add-binary",
-        f"{deps.ffmpeg_path}{sep}.",
         "--collect-submodules",
         "yt_dlp",
+        "--collect-submodules",
+        "cryptography",
+        "--collect-submodules",
+        "websocket",
     ]
-
-    if deps.ffprobe_path:
-        cmd.extend(["--add-binary", f"{deps.ffprobe_path}{sep}."])
-
     cmd.append(str(ROOT / "app.py"))
 
     print("Running PyInstaller...")
@@ -92,10 +99,43 @@ def build() -> int:
     if result.returncode != 0:
         return result.returncode
 
-    dist_exe = ROOT / "dist" / (f"{EXE_NAME}.exe" if os.name == "nt" else EXE_NAME)
-    if dist_exe.exists():
-        size_mb = dist_exe.stat().st_size / (1024 * 1024)
-        print(f"Build succeeded: {dist_exe} ({size_mb:.1f} MB)")
+    raw_exe = ROOT / "dist" / (f"{EXE_NAME}.exe" if os.name == "nt" else EXE_NAME)
+    if not raw_exe.exists():
+        print("ERROR: Built executable missing.", file=sys.stderr)
+        return 1
+
+    # Assemble clean Portable Mode folder: dist/FETCH/
+    portable_dir = ROOT / "dist" / "FETCH"
+    portable_dir.mkdir(parents=True, exist_ok=True)
+    target_exe = portable_dir / raw_exe.name
+    shutil.move(str(raw_exe), str(target_exe))
+
+    (portable_dir / "downloads").mkdir(exist_ok=True)
+    (portable_dir / "data" / "cache").mkdir(parents=True, exist_ok=True)
+    (portable_dir / "data" / "logs").mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_dir = portable_dir / "tools" / "ffmpeg"
+    ffprobe_dir = portable_dir / "tools" / "ffprobe"
+    ffmpeg_dir.mkdir(parents=True, exist_ok=True)
+    ffprobe_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(deps.ffmpeg_path, ffmpeg_dir / Path(deps.ffmpeg_path).name)
+    if deps.ffprobe_path:
+        shutil.copy2(deps.ffprobe_path, ffprobe_dir / Path(deps.ffprobe_path).name)
+
+    (portable_dir / "README.txt").write_text(
+        "FETCH Portable Media Downloader\n"
+        "===============================\n\n"
+        "1. Double-click FETCH.exe to launch.\n"
+        "2. All settings, databases (history.db, links.db), cache, and logs are stored in 'data/'.\n"
+        "3. Downloads are saved in 'downloads/' by default.\n"
+        "4. FFmpeg and FFprobe are included in 'tools/'.\n"
+        "5. Move this entire FETCH folder to any Windows PC or USB drive with all data preserved.\n",
+        encoding="utf-8",
+    )
+
+    size_mb = target_exe.stat().st_size / (1024 * 1024)
+    print(f"Portable build succeeded: {target_exe} ({size_mb:.1f} MB)")
     return 0
 
 

@@ -28,10 +28,15 @@ from src.core.models import (
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[DownloadProgress], None]
+RateLimitProvider = Callable[[], int | None]
 
 
 class DownloadCancelledError(Exception):
     """Internal exception raised to abort an active download."""
+
+
+class DownloadPausedError(Exception):
+    """Internal exception raised to pause an active download while preserving .part files."""
 
 
 def sanitize_filename(name: str, max_len: int = 120) -> str:
@@ -42,8 +47,8 @@ def sanitize_filename(name: str, max_len: int = 120) -> str:
     return cleaned[:max_len].rstrip(" .")
 
 
-def build_unique_base_path(output_dir: Path, title: str, target_ext: str) -> Path:
-    safe_title = sanitize_filename(title)
+def build_unique_base_path(output_dir: Path, title_or_stem: str, target_ext: str) -> Path:
+    safe_title = sanitize_filename(title_or_stem, max_len=140)
     candidate = output_dir / safe_title
     if not candidate.with_suffix(f".{target_ext}").exists():
         return candidate
@@ -74,17 +79,39 @@ def _cleanup_partial_files(output_dir: Path, base_stem: str) -> None:
         logger.debug("Cleanup skipped: %s", exc)
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    lower = str(exc).lower()
+    return any(
+        k in lower
+        for k in (
+            "timed out",
+            "timeout",
+            "connection",
+            "reset by peer",
+            "temporarily unavailable",
+            "429",
+            "502",
+            "503",
+            "504",
+            "urlopen error",
+            "incomplete read",
+        )
+    )
+
+
 def _download_direct_file(
     url: str,
     dest_path: Path,
     on_progress: ProgressCallback,
     cancel_event: threading.Event,
+    pause_event: threading.Event | None = None,
+    rate_limit_provider: RateLimitProvider | None = None,
     *,
     percent_offset: float = 0.0,
     percent_span: float = 100.0,
     status_prefix: str = "Downloading image...",
 ) -> None:
-    """Stream an image or direct asset via HTTPS with real-time progress and cancellation."""
+    """Stream an image or direct asset via HTTPS with real-time progress, throttling, and cancellation."""
     ctx = ssl.create_default_context()
     req = urllib.request.Request(
         url,
@@ -96,16 +123,33 @@ def _download_direct_file(
         downloaded = 0
         start_time = time.monotonic()
         last_emit = 0.0
+        window_bytes = 0
+        window_start = start_time
 
         with dest_path.open("wb") as fh:
             while True:
                 if cancel_event.is_set():
                     raise DownloadCancelledError("Download cancelled by user.")
+                if pause_event is not None and pause_event.is_set():
+                    raise DownloadPausedError("Download paused by user.")
+
                 chunk = resp.read(64 * 1024)
                 if not chunk:
                     break
                 fh.write(chunk)
                 downloaded += len(chunk)
+                window_bytes += len(chunk)
+
+                limit_bps = rate_limit_provider() if rate_limit_provider else None
+                if limit_bps and limit_bps > 0:
+                    elapsed_w = time.monotonic() - window_start
+                    expected_w = window_bytes / float(limit_bps)
+                    if expected_w > elapsed_w:
+                        time.sleep(min(0.5, expected_w - elapsed_w))
+                    if time.monotonic() - window_start >= 1.0:
+                        window_bytes = 0
+                        window_start = time.monotonic()
+
                 now = time.monotonic()
                 if now - last_emit >= 0.06 or (total_bytes and downloaded >= total_bytes):
                     last_emit = now
@@ -138,6 +182,10 @@ class MediaDownloader:
         request: DownloadRequest,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
+        *,
+        pause_event: threading.Event | None = None,
+        rate_limit_provider: RateLimitProvider | None = None,
+        resumable_base_override: Path | None = None,
     ) -> DownloadResult:
         output_dir = request.output_dir
         try:
@@ -153,18 +201,43 @@ class MediaDownloader:
             return DownloadResult(success=False, error_message="yt-dlp is not available.")
 
         if request.mode == "image":
-            return self._download_single_image(request, on_progress, cancel_event)
+            return self._download_single_image(
+                request,
+                on_progress,
+                cancel_event,
+                pause_event=pause_event,
+                rate_limit_provider=rate_limit_provider,
+            )
 
         if request.mode == "carousel":
-            return self._download_carousel(request, deps.ffmpeg_path, on_progress, cancel_event)
+            return self._download_carousel(
+                request,
+                deps.ffmpeg_path,
+                on_progress,
+                cancel_event,
+                pause_event=pause_event,
+                rate_limit_provider=rate_limit_provider,
+            )
 
-        return self._download_yt_dlp_media(request, deps.ffmpeg_path, deps.ffmpeg_available, on_progress, cancel_event)
+        return self._download_yt_dlp_media(
+            request,
+            deps.ffmpeg_path,
+            deps.ffmpeg_available,
+            on_progress,
+            cancel_event,
+            pause_event=pause_event,
+            rate_limit_provider=rate_limit_provider,
+            resumable_base_override=resumable_base_override,
+        )
 
     def _download_single_image(
         self,
         request: DownloadRequest,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
+        *,
+        pause_event: threading.Event | None = None,
+        rate_limit_provider: RateLimitProvider | None = None,
     ) -> DownloadResult:
         img_opt: ImageOption | None = request.image_option or (
             request.analysis.image_options[0] if request.analysis.image_options else None
@@ -172,12 +245,24 @@ class MediaDownloader:
         if img_opt is None:
             return DownloadResult(success=False, error_message="No image option available to download.")
 
-        base_path = build_unique_base_path(request.output_dir, request.analysis.title, img_opt.ext)
+        stem = request.custom_filename_stem or request.analysis.title
+        base_path = build_unique_base_path(request.output_dir, stem, img_opt.ext)
         dest_path = base_path.with_suffix(f".{img_opt.ext}")
 
         on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text="Starting image download..."))
         try:
-            _download_direct_file(img_opt.url, dest_path, on_progress, cancel_event)
+            _download_direct_file(
+                img_opt.url,
+                dest_path,
+                on_progress,
+                cancel_event,
+                pause_event=pause_event,
+                rate_limit_provider=rate_limit_provider,
+            )
+        except DownloadPausedError:
+            dest_path.unlink(missing_ok=True)
+            on_progress(DownloadProgress(stage="paused", percent=0.0, status_text="Paused"))
+            return DownloadResult(success=False, paused=True, output_dir=request.output_dir)
         except DownloadCancelledError:
             dest_path.unlink(missing_ok=True)
             on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
@@ -186,7 +271,12 @@ class MediaDownloader:
             dest_path.unlink(missing_ok=True)
             msg = f"Failed to download image: {exc}"
             on_progress(DownloadProgress(stage="error", percent=0.0, status_text=msg))
-            return DownloadResult(success=False, output_dir=request.output_dir, error_message=msg)
+            return DownloadResult(
+                success=False,
+                output_dir=request.output_dir,
+                error_message=msg,
+                is_transient_network_error=_is_transient_error(exc),
+            )
 
         size_bytes = dest_path.stat().st_size if dest_path.exists() else None
         on_progress(DownloadProgress(stage="finished", percent=100.0, status_text="Download complete!"))
@@ -205,6 +295,9 @@ class MediaDownloader:
         ffmpeg_path: str | None,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
+        *,
+        pause_event: threading.Event | None = None,
+        rate_limit_provider: RateLimitProvider | None = None,
     ) -> DownloadResult:
         selected: list[CarouselItem] = [
             it for it in (request.carousel_items or request.analysis.carousel_items) if it.selected
@@ -214,16 +307,20 @@ class MediaDownloader:
 
         total_items = len(selected)
         saved_files: list[Path] = []
+        base_stem = request.custom_filename_stem or sanitize_filename(request.analysis.title, 80)
         on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text=f"Preparing {total_items} items..."))
 
         for idx, item in enumerate(selected):
             if cancel_event.is_set():
                 on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
                 return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+            if pause_event is not None and pause_event.is_set():
+                on_progress(DownloadProgress(stage="paused", percent=(idx / total_items) * 100.0, status_text="Paused"))
+                return DownloadResult(success=False, paused=True, output_dir=request.output_dir)
 
             span = 100.0 / total_items
             offset = idx * span
-            item_title = f"{sanitize_filename(request.analysis.title, 80)} - {item.index:02d}"
+            item_title = f"{base_stem} - {item.index:02d}"
 
             try:
                 if item.media_type in (MediaType.IMAGE, MediaType.GIF) and item.image_options:
@@ -234,6 +331,8 @@ class MediaDownloader:
                         dest,
                         on_progress,
                         cancel_event,
+                        pause_event=pause_event,
+                        rate_limit_provider=rate_limit_provider,
                         percent_offset=offset,
                         percent_span=span,
                         status_prefix=f"Downloading item {idx + 1} of {total_items}...",
@@ -260,16 +359,27 @@ class MediaDownloader:
                             )
                         ),
                         cancel_event=cancel_event,
+                        pause_event=pause_event,
+                        rate_limit_provider=rate_limit_provider,
+                        continuedl=request.resumable,
                     )
                     if out_file:
                         saved_files.append(out_file)
+            except DownloadPausedError:
+                on_progress(DownloadProgress(stage="paused", percent=offset, status_text="Paused"))
+                return DownloadResult(success=False, paused=True, output_dir=request.output_dir)
             except DownloadCancelledError:
                 on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
                 return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
             except Exception as exc:  # noqa: BLE001
                 msg = f"Failed downloading item {idx + 1}: {exc}"
                 on_progress(DownloadProgress(stage="error", percent=0.0, status_text=msg))
-                return DownloadResult(success=False, output_dir=request.output_dir, error_message=msg)
+                return DownloadResult(
+                    success=False,
+                    output_dir=request.output_dir,
+                    error_message=msg,
+                    is_transient_network_error=_is_transient_error(exc),
+                )
 
         total_size = sum(p.stat().st_size for p in saved_files if p.exists())
         on_progress(DownloadProgress(stage="finished", percent=100.0, status_text=f"Downloaded {len(saved_files)} items!"))
@@ -292,20 +402,27 @@ class MediaDownloader:
         ffmpeg_path: str | None,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
+        pause_event: threading.Event | None = None,
+        rate_limit_provider: RateLimitProvider | None = None,
         postprocessors: list[dict[str, Any]] | None = None,
         postprocessor_args: dict[str, list[str]] | None = None,
         needs_ffmpeg: bool = False,
         has_two_streams: bool = False,
         mode: str = "video",
+        continuedl: bool = True,
     ) -> Path | None:
         final_filepath: Path | None = None
         last_emit_time = 0.0
         stream_index = 0
+        last_downloaded = 0
+        last_time = time.monotonic()
 
         def progress_hook(d: dict[str, Any]) -> None:
-            nonlocal last_emit_time, stream_index, final_filepath
+            nonlocal last_emit_time, stream_index, final_filepath, last_downloaded, last_time
             if cancel_event.is_set():
                 raise DownloadCancelledError("Download cancelled by user.")
+            if pause_event is not None and pause_event.is_set():
+                raise DownloadPausedError("Download paused by user.")
 
             status = d.get("status")
             filename = d.get("filename")
@@ -318,6 +435,20 @@ class MediaDownloader:
                 total = d.get("total_bytes") or d.get("total_bytes_estimate")
                 speed = d.get("speed")
                 eta = d.get("eta")
+
+                # Dynamic cooperative bandwidth throttling
+                if isinstance(downloaded, (int, float)) and rate_limit_provider:
+                    limit_bps = rate_limit_provider()
+                    if limit_bps and limit_bps > 0:
+                        delta_bytes = max(0, int(downloaded) - last_downloaded)
+                        delta_t = max(0.001, now - last_time)
+                        if delta_bytes > 0 and (delta_bytes / delta_t) > limit_bps:
+                            sleep_sec = min(0.6, (delta_bytes / float(limit_bps)) - delta_t)
+                            if sleep_sec > 0.005:
+                                time.sleep(sleep_sec)
+                                now = time.monotonic()
+                        last_downloaded = int(downloaded)
+                        last_time = now
 
                 if now - last_emit_time < 0.08 and downloaded != total:
                     return
@@ -357,6 +488,8 @@ class MediaDownloader:
                 )
             elif status == "finished":
                 stream_index += 1
+                last_downloaded = 0
+                last_time = time.monotonic()
                 if has_two_streams and stream_index == 1:
                     on_progress(
                         DownloadProgress(
@@ -374,6 +507,8 @@ class MediaDownloader:
             nonlocal final_filepath
             if cancel_event.is_set():
                 raise DownloadCancelledError("Download cancelled by user.")
+            if pause_event is not None and pause_event.is_set():
+                raise DownloadPausedError("Download paused by user.")
             info_dict = d.get("info_dict") or {}
             pp_fp = info_dict.get("filepath")
             if pp_fp:
@@ -389,13 +524,16 @@ class MediaDownloader:
             "noplaylist": True,
             "outtmpl": outtmpl,
             "windowsfilenames": True,
-            "overwrites": True,
-            "continuedl": False,
+            "overwrites": not continuedl,
+            "continuedl": continuedl,
             "format": format_selector,
             "socket_timeout": SOCKET_TIMEOUT_SECONDS,
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
         }
+        initial_limit = rate_limit_provider() if rate_limit_provider else None
+        if initial_limit and initial_limit > 0:
+            ydl_opts["ratelimit"] = initial_limit
         if ffmpeg_path:
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
         if merge_container:
@@ -423,6 +561,10 @@ class MediaDownloader:
         ffmpeg_available: bool,
         on_progress: ProgressCallback,
         cancel_event: threading.Event,
+        *,
+        pause_event: threading.Event | None = None,
+        rate_limit_provider: RateLimitProvider | None = None,
+        resumable_base_override: Path | None = None,
     ) -> DownloadResult:
         if request.mode == "video":
             vopt = request.video_option
@@ -470,7 +612,11 @@ class MediaDownloader:
             )
 
         temp_ext = "mp4" if (request.mode == "video" and request.video_option and request.video_option.convert_to_gif) else target_ext
-        base_path = build_unique_base_path(request.output_dir, request.analysis.title, target_ext)
+        if resumable_base_override is not None:
+            base_path = resumable_base_override
+        else:
+            stem = request.custom_filename_stem or request.analysis.title
+            base_path = build_unique_base_path(request.output_dir, stem, target_ext)
         outtmpl = f"{base_path}.%(ext)s"
 
         on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text="Starting download..."))
@@ -484,14 +630,16 @@ class MediaDownloader:
                 ffmpeg_path=ffmpeg_path,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
+                pause_event=pause_event,
+                rate_limit_provider=rate_limit_provider,
                 postprocessors=postprocessors,
                 postprocessor_args=postprocessor_args,
                 needs_ffmpeg=needs_ffmpeg,
                 has_two_streams=has_two_streams,
                 mode=request.mode,
+                continuedl=request.resumable,
             )
 
-            # Convert silent MP4 to animated GIF if requested
             if request.mode == "video" and request.video_option and request.video_option.convert_to_gif:
                 src_mp4 = final_fp if (final_fp and final_fp.exists()) else base_path.with_suffix(f".{temp_ext}")
                 gif_dest = base_path.with_suffix(".gif")
@@ -517,11 +665,17 @@ class MediaDownloader:
                     raise RuntimeError(proc.stderr or "FFmpeg GIF conversion failed.")
                 final_fp = gif_dest
 
+        except DownloadPausedError:
+            on_progress(DownloadProgress(stage="paused", percent=0.0, status_text="Paused"))
+            return DownloadResult(success=False, paused=True, output_dir=request.output_dir)
         except DownloadCancelledError:
             _cleanup_partial_files(request.output_dir, base_path.name)
             on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
             return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
         except Exception as exc:  # noqa: BLE001
+            if pause_event is not None and pause_event.is_set():
+                on_progress(DownloadProgress(stage="paused", percent=0.0, status_text="Paused"))
+                return DownloadResult(success=False, paused=True, output_dir=request.output_dir)
             if cancel_event.is_set():
                 _cleanup_partial_files(request.output_dir, base_path.name)
                 on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
@@ -529,7 +683,12 @@ class MediaDownloader:
             logger.exception("Download failed")
             err = _friendly_download_error(exc)
             on_progress(DownloadProgress(stage="error", percent=0.0, status_text=err))
-            return DownloadResult(success=False, output_dir=request.output_dir, error_message=err)
+            return DownloadResult(
+                success=False,
+                output_dir=request.output_dir,
+                error_message=err,
+                is_transient_network_error=_is_transient_error(exc),
+            )
 
         expected = base_path.with_suffix(f".{target_ext}")
         if expected.exists():
@@ -562,8 +721,8 @@ def _friendly_download_error(exc: Exception) -> str:
         return "Permission denied writing to the selected folder."
     if "requested format is not available" in lower:
         return "That format is no longer available. Click Analyze again to refresh."
-    if "timed out" in lower or "connection" in lower or "urlopen error" in lower:
-        return "Network connection interrupted during download. Please try again."
+    if _is_transient_error(exc):
+        return "Network connection interrupted during download. Click Retry to resume."
     if msg.startswith("ERROR:"):
         msg = msg[len("ERROR:"):].strip()
     return msg or "Download failed due to an unexpected error."

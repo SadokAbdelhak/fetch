@@ -1,0 +1,17 @@
+{
+  "name": "fetch-sync-relay",
+  "version": "1.0.0",
+  "description": "Lightweight end-to-end encrypted relay and device pairing server for FETCH Sync",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/server.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.1"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

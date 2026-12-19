@@ -1,0 +1,14 @@
+# Gradle & Android Studio
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+*.iml
+captures/
+.cxx/
+
+# Release signing secrets (never commit private keys or passwords)
+keystore/*.jks
+keystore/*.keystore
+keystore.properties

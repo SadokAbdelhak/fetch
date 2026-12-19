@@ -11,13 +11,14 @@ build/
 dist/
 *.spec
 
-# Testing & logs
+# Portable runtime data & testing
+data/
+downloads/
+tools/
+README.txt
 .pytest_cache/
 logs/
 *.log
-
-# Downloads & temp test outputs
-downloads/
 test_downloads/
 *.part
 *.ytdl

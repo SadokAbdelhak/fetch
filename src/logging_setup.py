@@ -1,4 +1,4 @@
-"""Structured rotating-file and console logging setup."""
+"""Rotating file logger stored in portable data/logs/."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from src.config import get_app_data_dir
+from src.config import get_logs_dir
 
 _CONFIGURED = False
 
@@ -14,9 +14,9 @@ _CONFIGURED = False
 def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> Path:
     """Configure application-wide logging once and return the log file path."""
     global _CONFIGURED
-    target_dir = log_dir or (get_app_data_dir() / "logs")
+    target_dir = log_dir or get_logs_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
-    log_file = target_dir / "youtube_whisperer.log"
+    log_file = target_dir / "fetch.log"
 
     if _CONFIGURED:
         return log_file
@@ -31,7 +31,7 @@ def setup_logging(log_dir: Path | None = None, level: int = logging.INFO) -> Pat
 
     file_handler = RotatingFileHandler(
         log_file,
-        maxBytes=2 * 1024 * 1024,
+        maxBytes=3 * 1024 * 1024,
         backupCount=3,
         encoding="utf-8",
     )
