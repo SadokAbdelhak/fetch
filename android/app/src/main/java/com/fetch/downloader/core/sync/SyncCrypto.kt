@@ -33,6 +33,8 @@ data class SyncIdentity(
     val relayUrl: String = SyncCrypto.DEFAULT_RELAY_URL,
     val authToken: String = "",
     val registeredRelayUrl: String = "",
+    val remoteClipboardEnabled: Boolean = true,
+    val remoteNotificationsEnabled: Boolean = true,
 )
 
 object SyncCrypto {

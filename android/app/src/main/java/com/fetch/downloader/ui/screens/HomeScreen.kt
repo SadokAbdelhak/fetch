@@ -24,7 +24,11 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.Notifications
@@ -32,6 +36,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,8 +50,10 @@ import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,6 +63,7 @@ import com.fetch.downloader.core.platform.PlatformDetector
 import com.fetch.downloader.ui.components.FetchBadge
 import com.fetch.downloader.ui.components.FetchCard
 import com.fetch.downloader.ui.components.FetchLogoIcon
+import com.fetch.downloader.ui.components.FetchPrimaryButton
 import com.fetch.downloader.ui.components.PlatformIcon
 import com.fetch.downloader.ui.theme.LocalFetchColors
 
@@ -71,9 +79,11 @@ fun HomeScreen(
     onDroppedSingleUrl: (PlatformId, String) -> Unit,
 ) {
     val c = LocalFetchColors.current
+    val clipboard = LocalClipboardManager.current
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val columns = if (screenWidthDp >= 720) 3 else 2
     var isDragHovering by remember { mutableStateOf(false) }
+    var quickUrl by remember { mutableStateOf("") }
 
     val activeCount = queueItems.count { it.status == "downloading" }
     val queuedCount = queueItems.count { it.status == "queued" }
@@ -205,6 +215,84 @@ fun HomeScreen(
                     color = if (isDragHovering) c.accent else c.textSecondary,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+            }
+        }
+
+        item(span = { GridItemSpan(columns) }) {
+            val detectedUrls = remember(quickUrl) { PlatformDetector.extractUrlsFromText(quickUrl) }
+            val detectedPlatform = remember(detectedUrls) {
+                if (detectedUrls.size == 1) PlatformDetector.detectPlatformForUrl(detectedUrls.first()) else null
+            }
+
+            fun launchQuickDetected() {
+                if (detectedUrls.isEmpty()) return
+                if (detectedUrls.size > 1) {
+                    onOpenBatch(detectedUrls.joinToString("\n"))
+                } else {
+                    val first = detectedUrls.first()
+                    val plat = PlatformDetector.detectPlatformForUrl(first)
+                    if (plat != null) {
+                        onDroppedSingleUrl(plat, first)
+                    } else {
+                        onOpenBatch(first)
+                    }
+                }
+                quickUrl = ""
+            }
+
+            FetchCard(contentPadding = PaddingValues(12.dp)) {
+                OutlinedTextField(
+                    value = quickUrl,
+                    onValueChange = { quickUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("Paste any supported URL to auto-detect...", fontSize = 13.sp) },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { launchQuickDetected() }),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (quickUrl.isNotEmpty()) {
+                                IconButton(onClick = { quickUrl = "" }) {
+                                    Icon(Icons.Outlined.Clear, contentDescription = "Clear", tint = c.textMuted)
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clip.isNotBlank()) quickUrl = clip
+                                }
+                            ) {
+                                Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste", tint = c.accent)
+                            }
+                        }
+                    },
+                )
+                if (detectedUrls.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (detectedPlatform != null) {
+                            PlatformIcon(platform = detectedPlatform, size = 18.dp)
+                            FetchBadge(text = "${detectedPlatform.displayName} detected", accent = true)
+                        } else if (detectedUrls.size > 1) {
+                            FetchBadge(text = "${detectedUrls.size} URLs detected (Batch)", accent = true)
+                        } else {
+                            FetchBadge(text = "URL detected", accent = false)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        FetchPrimaryButton(
+                            text = when {
+                                detectedPlatform != null -> "Analyze ${detectedPlatform.displayName}"
+                                detectedUrls.size > 1 -> "Analyze ${detectedUrls.size}"
+                                else -> "Analyze"
+                            },
+                            onClick = { launchQuickDetected() },
+                        )
+                    }
+                }
             }
         }
 

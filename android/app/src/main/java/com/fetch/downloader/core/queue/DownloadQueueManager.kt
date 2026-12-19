@@ -16,6 +16,7 @@ import com.fetch.downloader.core.model.DownloadOutcome
 import com.fetch.downloader.core.model.DownloadProgressUpdate
 import com.fetch.downloader.core.model.DownloadSpec
 import com.fetch.downloader.core.notifications.NotificationHelper
+import com.fetch.downloader.core.sync.FetchSyncManager
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -176,6 +177,7 @@ object DownloadQueueManager {
                     req,
                 )
             }
+            FetchSyncManager.updateLocalQueueSnapshot(dao.getAll(), force = true)
         }
     }
 
@@ -311,7 +313,7 @@ object DownloadQueueManager {
         val dao = FetchDatabase.getInstance(ctx).queueDao()
         val current = dao.getById(itemId) ?: return
         if (current.status == "paused" || current.status == "cancelled") return
-        dao.updateProgress(
+            FetchDatabase.getInstance(ctx).queueDao().updateProgress(
             id = itemId,
             percent = update.percent.coerceIn(0f, 100f),
             downloadedBytes = update.downloadedBytes,
@@ -320,6 +322,7 @@ object DownloadQueueManager {
             etaSeconds = update.etaSeconds,
             statusText = update.statusText,
         )
+        FetchSyncManager.updateLocalQueueSnapshot(dao.getAll(), force = false)
     }
 
     suspend fun recordFinished(itemId: String, spec: DownloadSpec, outcome: DownloadOutcome) {
@@ -381,6 +384,11 @@ object DownloadQueueManager {
                         fileUri = outcome.savedUri,
                     )
                 }
+                FetchSyncManager.broadcastDownloadEvent(
+                    title = outcome.savedFileName ?: spec.analysis.title,
+                    platform = spec.analysis.platform.id,
+                    status = "completed",
+                )
                 checkBatchCompletion(ctx, current.batchId, settings.notificationsEnabled)
             }
             else -> {
@@ -404,9 +412,16 @@ object DownloadQueueManager {
                         level = "error",
                     )
                 }
+                FetchSyncManager.broadcastDownloadEvent(
+                    title = spec.analysis.title,
+                    platform = spec.analysis.platform.id,
+                    status = "failed",
+                    detail = msg,
+                )
                 checkBatchCompletion(ctx, current.batchId, settings.notificationsEnabled)
             }
         }
+        FetchSyncManager.updateLocalQueueSnapshot(dao.getAll(), force = true)
         dispatchQueue()
     }
 

@@ -211,3 +211,177 @@ def test_sync_ui_incoming_banner_never_auto_downloads(tmp_path: Path) -> None:
     finally:
         w.close()
         app.processEvents()
+
+
+def test_home_quick_url_auto_source_detection(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    from src.core.models import AppSettings
+    from src.core.settings_store import SettingsStore
+    from src.core.database import HistoryDatabase, LinkHistoryDatabase
+
+    w = MainWindow(
+        settings_store=SettingsStore(tmp_path / "settings.json"),
+        history_db=HistoryDatabase(tmp_path / "h.db"),
+        link_db=LinkHistoryDatabase(tmp_path / "l.db"),
+        enable_clipboard=False,
+        enable_sync_network=False,
+    )
+    try:
+        hp = w._home_page
+        hp._quick_input.setText("https://www.tiktok.com/@user/video/1234567890")
+        app.processEvents()
+        assert "TikTok detected" in hp._detected_badge.text()
+        assert hp._quick_go_btn.isEnabled()
+
+        hp._quick_input.setText("https://youtu.be/jNQXAC9IVRw\nhttps://x.com/user/status/12345")
+        app.processEvents()
+        assert "Batch (2 URLs)" in hp._detected_badge.text()
+    finally:
+        w.close()
+        app.processEvents()
+
+
+def test_sync_remote_notifications_telemetry_clipboard_and_wakeup(tmp_path: Path) -> None:
+    from PySide6.QtCore import Qt
+    from src.ui.clipboard_watcher import ClipboardWatcher
+
+    app = QApplication.instance() or QApplication([])
+    store_pc = SyncStore(tmp_path / "pc_sync.db")
+    store_mob = SyncStore(tmp_path / "mob_sync.db")
+
+    mgr_pc = FetchSyncManager(
+        store=store_pc,
+        identity_path=tmp_path / "pc_id.json",
+        relay_url_override="http://127.0.0.1:1",
+        enable_network_loops=False,
+    )
+    mgr_mob = FetchSyncManager(
+        store=store_mob,
+        identity_path=tmp_path / "mob_id.json",
+        relay_url_override="http://127.0.0.1:1",
+        enable_network_loops=False,
+    )
+    mgr_pc._start_lan_server()
+    mgr_mob._start_lan_server()
+
+    try:
+        from src.core.sync_store import SyncPeer
+
+        mgr_pc._store.upsert_peer(
+            SyncPeer(
+                device_id=mgr_mob.identity.device_id,
+                device_name=mgr_mob.identity.device_name,
+                custom_name="",
+                platform="android",
+                public_key=mgr_mob.identity.public_key_b64,
+                link_id="lan-1",
+                lan_host="127.0.0.1",
+                lan_port=mgr_mob.lan_port,
+                online=True,
+                last_seen=int(time.time() * 1000),
+            )
+        )
+        mgr_mob._store.upsert_peer(
+            SyncPeer(
+                device_id=mgr_pc.identity.device_id,
+                device_name=mgr_pc.identity.device_name,
+                custom_name="",
+                platform="windows",
+                public_key=mgr_pc.identity.public_key_b64,
+                link_id="lan-1",
+                lan_host="127.0.0.1",
+                lan_port=mgr_pc.lan_port,
+                online=True,
+                last_seen=int(time.time() * 1000),
+            )
+        )
+
+        notifs = []
+        clips = []
+        mgr_mob.remote_download_notified.connect(lambda n: notifs.append(n), Qt.ConnectionType.DirectConnection)
+        mgr_mob.remote_clipboard_received.connect(lambda c: clips.append(c), Qt.ConnectionType.DirectConnection)
+
+        # 1. Remote download notification
+        peer_mob = mgr_pc._store.get_peer(mgr_mob.identity.device_id)
+        assert peer_mob is not None
+        ok_ev = mgr_pc._send_encrypted_payload_to_peer(
+            peer_mob,
+            {
+                "kind": "download_event",
+                "transferId": "ev_dl_1",
+                "title": "Sample.mp4",
+                "platform": "youtube",
+                "status": "completed",
+                "detail": "",
+            },
+            allow_offline_relay=False,
+        )
+        assert ok_ev
+        assert len(notifs) == 1
+        assert notifs[0].title == "Sample.mp4"
+        assert store_mob.list_history() == []
+
+        # 2. Device Dashboard active download telemetry
+        ok_stat = mgr_pc._send_encrypted_payload_to_peer(
+            peer_mob,
+            {
+                "kind": "device_status",
+                "transferId": "stat_1",
+                "activeCount": 1,
+                "queuedCount": 2,
+                "downloads": [
+                    {
+                        "id": "q1",
+                        "title": "Nature 4K",
+                        "platform": "youtube",
+                        "status": "downloading",
+                        "percent": 62.5,
+                        "speedText": "5.1 MB/s",
+                        "etaText": "0:08",
+                    }
+                ],
+            },
+            allow_offline_relay=False,
+        )
+        assert ok_stat
+        telem = mgr_mob.get_peer_telemetry(mgr_pc.identity.device_id)
+        assert telem is not None
+        assert telem.active_count == 1
+        assert telem.queued_count == 2
+        assert telem.downloads[0].title == "Nature 4K"
+
+        # 3. Remote clipboard + loop suppression
+        ok_clip = mgr_pc._send_encrypted_payload_to_peer(
+            peer_mob,
+            {
+                "kind": "clipboard_sync",
+                "transferId": "clip_1",
+                "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                "platform": "youtube",
+            },
+            allow_offline_relay=False,
+        )
+        assert ok_clip
+        assert len(clips) == 1
+        assert clips[0].url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        assert mgr_mob.last_remote_clipboard() is not None
+
+        watcher = ClipboardWatcher(enabled=True)
+        detected = []
+        watcher.url_detected.connect(lambda u, _p: detected.append(u))
+        watcher.suppress_next("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        app.clipboard().setText("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        app.processEvents()
+        assert detected == []
+
+        # 4. Wake-up reminder transition (offline -> online with notify_on_online=True)
+        store_mob.set_peer_notify_on_online(mgr_pc.identity.device_id, True)
+        assert store_mob.set_peer_presence(mgr_pc.identity.device_id, online=False) is None
+        woke = store_mob.set_peer_presence(mgr_pc.identity.device_id, online=True)
+        assert woke is not None
+        assert woke.device_id == mgr_pc.identity.device_id
+        # Second online update does not re-trigger
+        assert store_mob.set_peer_presence(mgr_pc.identity.device_id, online=True) is None
+    finally:
+        mgr_pc.shutdown()
+        mgr_mob.shutdown()

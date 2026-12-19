@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -151,6 +152,47 @@ class _LanRequestHandler(BaseHTTPRequestHandler):
         self._send(404, {"error": "Not found"})
 
 
+@dataclass(frozen=True)
+class PeerDownloadStatus:
+    id: str
+    title: str
+    platform: str
+    status: str
+    percent: float
+    speed_text: str = ""
+    eta_text: str = ""
+
+
+@dataclass(frozen=True)
+class PeerTelemetry:
+    device_id: str
+    active_count: int
+    queued_count: int
+    downloads: list[PeerDownloadStatus] = field(default_factory=list)
+    updated_at_ms: int = 0
+
+
+@dataclass(frozen=True)
+class RemoteClipboardEntry:
+    transfer_id: str
+    url: str
+    platform: str
+    from_device_id: str
+    from_device_name: str
+    received_at_ms: int
+
+
+@dataclass(frozen=True)
+class RemoteDownloadNotification:
+    transfer_id: str
+    title: str
+    platform: str
+    status: str  # "completed" | "failed"
+    detail: str
+    from_device_id: str
+    from_device_name: str
+
+
 class FetchSyncManager(QObject):
     """Coordinates device identity, QR/code pairing, LAN receiver, Cloud Relay WS, and E2EE transfers."""
 
@@ -160,6 +202,9 @@ class FetchSyncManager(QObject):
     pairing_request_received = Signal(dict)  # { sessionId, pairCode, joiner: {...}, isLan: bool }
     pairing_completed = Signal(bool, str)  # success, message
     incoming_link_received = Signal(object)  # SyncInboxItem
+    remote_download_notified = Signal(object)  # RemoteDownloadNotification
+    remote_clipboard_received = Signal(object)  # RemoteClipboardEntry
+    peer_came_online = Signal(object)  # SyncPeer
     status_message = Signal(str, str)  # msg, level
 
     def __init__(
@@ -191,6 +236,16 @@ class FetchSyncManager(QObject):
         self._active_pairing_session: dict[str, Any] | None = None
         self._pairing_lock = threading.Lock()
         self._worker_threads: list[threading.Thread] = []
+        self._peer_telemetry: dict[str, PeerTelemetry] = {}
+        self._last_remote_clipboard: RemoteClipboardEntry | None = None
+        self._seen_event_ids: dict[str, int] = {}
+        self._telemetry_lock = threading.Lock()
+        self._local_telemetry_snapshot: dict[str, Any] = {
+            "activeCount": 0,
+            "queuedCount": 0,
+            "downloads": [],
+        }
+        self._last_telemetry_push_ts: float = 0.0
         self.destroyed.connect(lambda _obj=None: self.shutdown())
 
         if enable_network_loops:
@@ -287,6 +342,14 @@ class FetchSyncManager(QObject):
     def list_history(self) -> list[SyncHistoryEntry]:
         return self._store.list_history()
 
+    def get_peer_telemetry(self, device_id: str) -> PeerTelemetry | None:
+        with self._telemetry_lock:
+            return self._peer_telemetry.get(device_id)
+
+    def last_remote_clipboard(self) -> RemoteClipboardEntry | None:
+        with self._telemetry_lock:
+            return self._last_remote_clipboard
+
     def lan_info_payload(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -323,6 +386,20 @@ class FetchSyncManager(QObject):
     def rename_peer(self, device_id: str, custom_name: str) -> None:
         self._store.rename_peer(device_id, custom_name)
         self.state_changed.emit()
+
+    def set_peer_notify_on_online(self, device_id: str, enabled: bool) -> None:
+        self._store.set_peer_notify_on_online(device_id, enabled)
+        self._safe_emit(self.state_changed)
+
+    def set_remote_clipboard_enabled(self, enabled: bool) -> None:
+        self._identity.remote_clipboard_enabled = bool(enabled)
+        save_identity(self._identity_path, self._identity)
+        self._safe_emit(self.state_changed)
+
+    def set_remote_notifications_enabled(self, enabled: bool) -> None:
+        self._identity.remote_notifications_enabled = bool(enabled)
+        save_identity(self._identity_path, self._identity)
+        self._safe_emit(self.state_changed)
 
     def set_relay_url(self, relay_url: str) -> None:
         cleaned = relay_url.strip().rstrip("/") or DEFAULT_SYNC_RELAY_URL
@@ -383,8 +460,10 @@ class FetchSyncManager(QObject):
             if self._ensure_registered():
                 code, peers_data = _http_json(f"{relay}/api/devices/links", token=self._identity.auth_token, timeout=8.0)
         if code == 200 and isinstance(peers_data.get("devices"), list):
-            self._store.upsert_peers_from_relay(peers_data["devices"])
+            woke_peers = self._store.upsert_peers_from_relay(peers_data["devices"])
             self._safe_emit(self.state_changed)
+            for wp in woke_peers:
+                self._safe_emit(self.peer_came_online, wp)
 
         self._pull_pending_and_flush()
 
@@ -513,15 +592,24 @@ class FetchSyncManager(QObject):
 
         if etype == "presence.update":
             did = str(payload.get("deviceId") or "")
+            is_online = bool(payload.get("online"))
             if did:
-                self._store.set_peer_presence(
+                woke_peer = self._store.set_peer_presence(
                     did,
-                    online=bool(payload.get("online")),
+                    online=is_online,
                     lan_host=str(payload.get("lanHost") or ""),
                     lan_port=int(payload.get("lanPort") or 0),
                     last_seen=int(payload.get("lastSeen") or 0),
                 )
                 self._safe_emit(self.state_changed)
+                if woke_peer is not None:
+                    self._safe_emit(self.peer_came_online, woke_peer)
+                if is_online:
+                    threading.Thread(
+                        target=self._push_local_telemetry_to_peer,
+                        args=(did,),
+                        daemon=True,
+                    ).start()
 
         elif etype == "pairing.join_request":
             self._safe_emit(self.pairing_request_received, {**payload, "isLan": False})
@@ -1072,10 +1160,234 @@ class FetchSyncManager(QObject):
         self.status_message.emit(msg, "info")
         return True, msg
 
+    def _mark_event_seen(self, transfer_id: str) -> bool:
+        """Return True if this non-history event transferId was NOT seen yet."""
+        now_ms = int(time.time() * 1000)
+        with self._telemetry_lock:
+            if transfer_id in self._seen_event_ids:
+                return False
+            self._seen_event_ids[transfer_id] = now_ms
+            if len(self._seen_event_ids) > 400:
+                oldest = sorted(self._seen_event_ids.items(), key=lambda kv: kv[1])[:100]
+                for k, _ in oldest:
+                    self._seen_event_ids.pop(k, None)
+            return True
+
+    def _send_encrypted_payload_to_peer(
+        self,
+        peer: SyncPeer,
+        payload_body: dict[str, Any],
+        *,
+        allow_offline_relay: bool,
+    ) -> bool:
+        if not peer.public_key:
+            return False
+        transfer_id = str(payload_body.get("transferId") or uuid.uuid4())
+        now_ms = int(payload_body.get("createdAt") or int(time.time() * 1000))
+        payload = {
+            **payload_body,
+            "transferId": transfer_id,
+            "fromDeviceId": self._identity.device_id,
+            "fromDeviceName": self._identity.device_name,
+            "fromPlatform": self._identity.platform,
+            "createdAt": now_ms,
+        }
+        ct_b64, nonce_b64 = encrypt_json_payload(self._identity.private_pem, peer.public_key, payload)
+
+        if peer.lan_host and peer.lan_port > 0:
+            lc, lresp = _http_json(
+                f"http://{peer.lan_host}:{peer.lan_port}/lan/transfer",
+                method="POST",
+                payload={
+                    "transferId": transfer_id,
+                    "fromDeviceId": self._identity.device_id,
+                    "fromDeviceName": self._identity.device_name,
+                    "fromPlatform": self._identity.platform,
+                    "ciphertextB64": ct_b64,
+                    "nonceB64": nonce_b64,
+                    "senderPubKeyB64": self._identity.public_key_b64,
+                    "createdAt": now_ms,
+                },
+                timeout=0.8,
+            )
+            if lc == 200 and lresp.get("ok"):
+                return True
+
+        if not allow_offline_relay and not peer.online:
+            return False
+
+        if self._ensure_registered():
+            rc, _ = _http_json(
+                f"{self._identity.relay_url.rstrip('/')}/api/transfers/send",
+                method="POST",
+                token=self._identity.auth_token,
+                payload={
+                    "transferId": transfer_id,
+                    "toDeviceId": peer.device_id,
+                    "ciphertextB64": ct_b64,
+                    "nonceB64": nonce_b64,
+                    "senderPubKeyB64": self._identity.public_key_b64,
+                },
+                timeout=6.0,
+            )
+            return rc in (200, 202)
+        return False
+
+    def broadcast_download_event_async(
+        self,
+        *,
+        title: str,
+        platform: str,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        """Notify paired devices (E2EE) when a download completes or fails on this PC."""
+        if not self._identity.remote_notifications_enabled:
+            return
+        peers = self._store.list_peers()
+        if not peers:
+            return
+
+        def _worker() -> None:
+            body = {
+                "kind": "download_event",
+                "title": title[:160],
+                "platform": platform,
+                "status": status,
+                "detail": detail[:200],
+            }
+            for peer in peers:
+                self._send_encrypted_payload_to_peer(
+                    peer,
+                    {**body, "transferId": f"ev_{uuid.uuid4()}"},
+                    allow_offline_relay=True,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def send_clipboard_url_async(self, url: str, platform: str | None = None, *, manual: bool = False) -> None:
+        """Push a copied supported media URL to online paired devices for Remote Clipboard."""
+        clean = url.strip()
+        if not clean:
+            return
+        plat_obj = detect_platform_for_url(clean)
+        if not manual and plat_obj is None:
+            return
+        if not manual and not self._identity.remote_clipboard_enabled:
+            return
+        peers = self._store.list_peers()
+        if not peers:
+            if manual:
+                self._safe_emit(self.status_message, "Pair a device first to push your clipboard.", "warning")
+            return
+
+        def _worker() -> None:
+            plat_str = platform or (plat_obj.value if plat_obj else "unknown")
+            sent = 0
+            for peer in peers:
+                if self._send_encrypted_payload_to_peer(
+                    peer,
+                    {
+                        "kind": "clipboard_sync",
+                        "transferId": f"clip_{uuid.uuid4()}",
+                        "url": clean,
+                        "platform": plat_str,
+                    },
+                    allow_offline_relay=False,
+                ):
+                    sent += 1
+            if manual:
+                if sent > 0:
+                    self._safe_emit(
+                        self.status_message,
+                        f"Pushed clipboard URL to {sent} online device(s).",
+                        "success",
+                    )
+                else:
+                    self._safe_emit(
+                        self.status_message,
+                        "No paired devices are currently online to receive Remote Clipboard.",
+                        "warning",
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def update_local_queue_telemetry(self, items: list[Any], *, force: bool = False) -> None:
+        """Throttled broadcast of active/queued downloads to online peers for Device Dashboard."""
+        active_entries: list[dict[str, Any]] = []
+        active_count = 0
+        queued_count = 0
+        for it in items:
+            st = str(getattr(getattr(it, "status", ""), "value", getattr(it, "status", "")))
+            if st == "downloading":
+                active_count += 1
+            elif st == "queued":
+                queued_count += 1
+            if st in ("downloading", "queued", "paused") and len(active_entries) < 6:
+                analysis = getattr(getattr(it, "request", None), "analysis", None)
+                title = getattr(analysis, "title", None) or getattr(it, "title", "Download")
+                plat = getattr(getattr(analysis, "platform", None), "value", getattr(it, "platform", "unknown"))
+                pct = float(getattr(it, "progress_percent", 0.0) or 0.0)
+                active_entries.append(
+                    {
+                        "id": str(getattr(it, "id", "")),
+                        "title": str(title)[:90],
+                        "platform": str(plat),
+                        "status": st,
+                        "percent": round(pct, 1),
+                        "speedText": str(getattr(it, "speed_text", "") or ""),
+                        "etaText": str(getattr(it, "eta_text", "") or ""),
+                    }
+                )
+
+        snapshot = {
+            "activeCount": active_count,
+            "queuedCount": queued_count,
+            "downloads": active_entries,
+        }
+        now = time.monotonic()
+        with self._telemetry_lock:
+            prev_active = int(self._local_telemetry_snapshot.get("activeCount", 0))
+            prev_queued = int(self._local_telemetry_snapshot.get("queuedCount", 0))
+            self._local_telemetry_snapshot = snapshot
+            important_change = (active_count != prev_active) or (queued_count != prev_queued)
+            if not force and not important_change and (now - self._last_telemetry_push_ts) < 2.0:
+                return
+            self._last_telemetry_push_ts = now
+
+        peers = [p for p in self._store.list_peers() if p.online or (p.lan_host and p.lan_port > 0)]
+        if not peers:
+            return
+        threading.Thread(
+            target=self._broadcast_telemetry_snapshot,
+            args=(peers, snapshot),
+            daemon=True,
+        ).start()
+
+    def _push_local_telemetry_to_peer(self, device_id: str) -> None:
+        peer = self._store.get_peer(device_id)
+        if peer is None:
+            return
+        with self._telemetry_lock:
+            snapshot = dict(self._local_telemetry_snapshot)
+        self._broadcast_telemetry_snapshot([peer], snapshot)
+
+    def _broadcast_telemetry_snapshot(self, peers: list[SyncPeer], snapshot: dict[str, Any]) -> None:
+        for peer in peers:
+            self._send_encrypted_payload_to_peer(
+                peer,
+                {
+                    "kind": "device_status",
+                    "transferId": f"stat_{uuid.uuid4()}",
+                    **snapshot,
+                },
+                allow_offline_relay=False,
+            )
+
     def handle_lan_transfer(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ok = self._process_encrypted_incoming(body, transport="lan")
         if ok:
-            self.state_changed.emit()
+            self._safe_emit(self.state_changed)
             return 200, {"ok": True, "transferId": body.get("transferId")}
         return 403, {"error": "Rejected encrypted transfer from unknown or invalid peer."}
 
@@ -1093,6 +1405,9 @@ class FetchSyncManager(QObject):
 
         if self._store.has_transfer_in_history(transfer_id):
             return True  # Duplicate delivery already handled
+        with self._telemetry_lock:
+            if transfer_id in self._seen_event_ids:
+                return True
 
         try:
             decrypted = decrypt_json_payload(
@@ -1103,6 +1418,81 @@ class FetchSyncManager(QObject):
             )
         except Exception:  # noqa: BLE001
             return False
+
+        kind = str(decrypted.get("kind") or "links")
+        created_at_ms = int(decrypted.get("createdAt") or raw.get("createdAt") or 0)
+        now_ms = int(time.time() * 1000)
+
+        if kind == "download_event":
+            if not self._mark_event_seen(transfer_id):
+                return True
+            if self._identity.remote_notifications_enabled:
+                notif = RemoteDownloadNotification(
+                    transfer_id=transfer_id,
+                    title=str(decrypted.get("title") or "Download"),
+                    platform=str(decrypted.get("platform") or "unknown"),
+                    status=str(decrypted.get("status") or "completed"),
+                    detail=str(decrypted.get("detail") or ""),
+                    from_device_id=peer.device_id,
+                    from_device_name=peer.display_name,
+                )
+                self._safe_emit(self.remote_download_notified, notif)
+            return True
+
+        if kind == "device_status":
+            if not self._mark_event_seen(transfer_id):
+                return True
+            if created_at_ms > 0 and abs(now_ms - created_at_ms) > 90_000:
+                return True  # Ignore stale progress telemetry
+            dl_list: list[PeerDownloadStatus] = []
+            for d in decrypted.get("downloads") or []:
+                if isinstance(d, dict):
+                    dl_list.append(
+                        PeerDownloadStatus(
+                            id=str(d.get("id") or ""),
+                            title=str(d.get("title") or "Download"),
+                            platform=str(d.get("platform") or "unknown"),
+                            status=str(d.get("status") or "downloading"),
+                            percent=float(d.get("percent") or 0.0),
+                            speed_text=str(d.get("speedText") or ""),
+                            eta_text=str(d.get("etaText") or ""),
+                        )
+                    )
+            telem = PeerTelemetry(
+                device_id=peer.device_id,
+                active_count=int(decrypted.get("activeCount") or 0),
+                queued_count=int(decrypted.get("queuedCount") or 0),
+                downloads=dl_list,
+                updated_at_ms=now_ms,
+            )
+            with self._telemetry_lock:
+                self._peer_telemetry[peer.device_id] = telem
+            self._safe_emit(self.state_changed)
+            return True
+
+        if kind == "clipboard_sync":
+            if not self._mark_event_seen(transfer_id):
+                return True
+            url = str(decrypted.get("url") or "").strip()
+            if not url:
+                return True
+            plat = str(decrypted.get("platform") or "").strip()
+            if not plat:
+                detected = detect_platform_for_url(url)
+                plat = detected.value if detected else "unknown"
+            entry = RemoteClipboardEntry(
+                transfer_id=transfer_id,
+                url=url,
+                platform=plat,
+                from_device_id=peer.device_id,
+                from_device_name=peer.display_name,
+                received_at_ms=created_at_ms or now_ms,
+            )
+            with self._telemetry_lock:
+                self._last_remote_clipboard = entry
+            self._safe_emit(self.remote_clipboard_received, entry)
+            self._safe_emit(self.state_changed)
+            return True
 
         urls = [str(u).strip() for u in (decrypted.get("urls") or []) if str(u).strip()]
         if not urls:
@@ -1120,10 +1510,10 @@ class FetchSyncManager(QObject):
             from_device_name=peer.display_name,
             to_device_name=self._identity.device_name,
             transport=transport,
-            created_at_ms=int(decrypted.get("createdAt") or raw.get("createdAt") or 0) or None,
+            created_at_ms=created_at_ms or None,
         )
         for item in created_items:
-            self.incoming_link_received.emit(item)
+            self._safe_emit(self.incoming_link_received, item)
         return True
 
     def cancel_transfer_async(self, transfer_id: str) -> None:

@@ -3,10 +3,13 @@ package com.fetch.downloader.core.sync
 import android.content.Context
 import android.graphics.Bitmap
 import com.fetch.downloader.core.data.FetchDatabase
+import com.fetch.downloader.core.data.QueueEntity
 import com.fetch.downloader.core.data.SyncHistoryEntity
 import com.fetch.downloader.core.data.SyncInboxEntity
 import com.fetch.downloader.core.data.SyncOutboxEntity
 import com.fetch.downloader.core.data.SyncPeerEntity
+import com.fetch.downloader.core.model.formatEta
+import com.fetch.downloader.core.model.formatSpeed
 import com.fetch.downloader.core.notifications.NotificationHelper
 import com.fetch.downloader.core.platform.PlatformDetector
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +65,33 @@ data class IncomingPairingAuth(
     val isLan: Boolean,
 )
 
+data class PeerDownloadStatus(
+    val id: String,
+    val title: String,
+    val platform: String,
+    val status: String,
+    val percent: Float,
+    val speedText: String = "",
+    val etaText: String = "",
+)
+
+data class PeerTelemetry(
+    val deviceId: String,
+    val activeCount: Int,
+    val queuedCount: Int,
+    val downloads: List<PeerDownloadStatus>,
+    val updatedAtMs: Long,
+)
+
+data class RemoteClipboardEntry(
+    val transferId: String,
+    val url: String,
+    val platform: String,
+    val fromDeviceId: String,
+    val fromDeviceName: String,
+    val receivedAtMs: Long,
+)
+
 object FetchSyncManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -93,6 +123,14 @@ object FetchSyncManager {
     private var activeWs: WebSocket? = null
 
     private val localPairingSessions = ConcurrentHashMap<String, JSONObject>()
+    private val seenEventIds = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var localTelemetrySnapshot = JSONObject()
+        .put("activeCount", 0)
+        .put("queuedCount", 0)
+        .put("downloads", JSONArray())
+    @Volatile
+    private var lastTelemetryPushMs: Long = 0L
 
     private val _identityState = MutableStateFlow<SyncIdentity?>(null)
     val identityState: StateFlow<SyncIdentity?> = _identityState.asStateFlow()
@@ -111,6 +149,15 @@ object FetchSyncManager {
 
     private val _incomingBannerItem = MutableStateFlow<SyncInboxEntity?>(null)
     val incomingBannerItem: StateFlow<SyncInboxEntity?> = _incomingBannerItem.asStateFlow()
+
+    private val _peerTelemetry = MutableStateFlow<Map<String, PeerTelemetry>>(emptyMap())
+    val peerTelemetry: StateFlow<Map<String, PeerTelemetry>> = _peerTelemetry.asStateFlow()
+
+    private val _remoteClipboard = MutableStateFlow<RemoteClipboardEntry?>(null)
+    val remoteClipboard: StateFlow<RemoteClipboardEntry?> = _remoteClipboard.asStateFlow()
+
+    private val _pendingClipboardWrite = MutableStateFlow<String?>(null)
+    val pendingClipboardWrite: StateFlow<String?> = _pendingClipboardWrite.asStateFlow()
 
     fun init(context: Context) {
         if (appContext != null) return
@@ -153,6 +200,32 @@ object FetchSyncManager {
 
     fun clearIncomingBannerOnly() {
         _incomingBannerItem.value = null
+    }
+
+    fun consumePendingClipboardWrite() {
+        _pendingClipboardWrite.value = null
+    }
+
+    fun setRemoteClipboardEnabled(enabled: Boolean) {
+        val ctx = appContext ?: return
+        val cur = identity ?: return
+        val updated = cur.copy(remoteClipboardEnabled = enabled)
+        identity = updated
+        _identityState.value = updated
+        SyncCrypto.saveIdentity(ctx, updated)
+    }
+
+    fun setRemoteNotificationsEnabled(enabled: Boolean) {
+        val ctx = appContext ?: return
+        val cur = identity ?: return
+        val updated = cur.copy(remoteNotificationsEnabled = enabled)
+        identity = updated
+        _identityState.value = updated
+        SyncCrypto.saveIdentity(ctx, updated)
+    }
+
+    fun setNotifyOnOnline(deviceId: String, enabled: Boolean) {
+        scope.launch { syncDao().setNotifyOnOnline(deviceId, enabled) }
     }
 
     private fun emitStatusLabel() {
@@ -440,20 +513,24 @@ object FetchSyncManager {
                 if (did.isBlank()) continue
                 remoteIds.add(did)
                 val existing = dao.getPeer(did)
-                dao.upsertPeer(
-                    SyncPeerEntity(
-                        deviceId = did,
-                        deviceName = p.optString("deviceName", "FETCH Device"),
-                        customName = existing?.customName.orEmpty(),
-                        platform = p.optString("platform", "unknown"),
-                        publicKey = p.optString("publicKey"),
-                        linkId = p.optString("linkId"),
-                        lanHost = p.optString("lanHost").ifBlank { existing?.lanHost.orEmpty() },
-                        lanPort = p.optInt("lanPort", 0).let { if (it > 0) it else (existing?.lanPort ?: 0) },
-                        online = p.optBoolean("online", false),
-                        lastSeen = p.optLong("lastSeen", 0L),
-                    )
+                val nowOnline = p.optBoolean("online", false)
+                val savedPeer = SyncPeerEntity(
+                    deviceId = did,
+                    deviceName = p.optString("deviceName", "FETCH Device"),
+                    customName = existing?.customName.orEmpty(),
+                    platform = p.optString("platform", "unknown"),
+                    publicKey = p.optString("publicKey"),
+                    linkId = p.optString("linkId"),
+                    lanHost = p.optString("lanHost").ifBlank { existing?.lanHost.orEmpty() },
+                    lanPort = p.optInt("lanPort", 0).let { if (it > 0) it else (existing?.lanPort ?: 0) },
+                    online = nowOnline,
+                    lastSeen = p.optLong("lastSeen", 0L),
+                    notifyOnOnline = existing?.notifyOnOnline ?: false,
                 )
+                dao.upsertPeer(savedPeer)
+                if (existing != null && !existing.online && nowOnline && existing.notifyOnOnline) {
+                    notifyPeerBackOnline(savedPeer)
+                }
             }
             for (local in dao.listPeersOnce()) {
                 if (local.deviceId !in remoteIds && !local.linkId.startsWith("lan-")) {
@@ -530,13 +607,32 @@ object FetchSyncManager {
             "presence.update" -> {
                 val did = payload.optString("deviceId")
                 if (did.isNotBlank()) {
+                    val prev = dao.getPeer(did)
+                    val nowOnline = payload.optBoolean("online", false)
                     dao.updatePresence(
                         deviceId = did,
-                        online = payload.optBoolean("online", false),
+                        online = nowOnline,
                         lanHost = payload.optString("lanHost"),
                         lanPort = payload.optInt("lanPort", 0),
                         lastSeen = payload.optLong("lastSeen", 0L),
                     )
+                    if (prev != null && !prev.online && nowOnline && prev.notifyOnOnline) {
+                        notifyPeerBackOnline(prev)
+                    }
+                    if (nowOnline) {
+                        val target = dao.getPeer(did)
+                        if (target != null) {
+                            scope.launch {
+                                sendEncryptedPayloadToPeer(
+                                    target,
+                                    JSONObject(localTelemetrySnapshot.toString())
+                                        .put("kind", "device_status")
+                                        .put("transferId", "stat_${UUID.randomUUID()}"),
+                                    allowOfflineRelay = false,
+                                )
+                            }
+                        }
+                    }
                 }
             }
             "pairing.join_request" -> {
@@ -1131,6 +1227,189 @@ object FetchSyncManager {
         }
     }
 
+    private fun notifyPeerBackOnline(peer: SyncPeerEntity) {
+        val ctx = appContext ?: return
+        NotificationHelper.notifyEvent(
+            context = ctx,
+            eventKey = "wake_${peer.deviceId}_${System.currentTimeMillis() / 15000L}",
+            title = "Device Back Online",
+            message = "${peer.displayName} is now online.",
+            level = "info",
+        )
+        _statusBanner.value = "${peer.displayName} came back online." to "info"
+    }
+
+    private fun markEventSeen(transferId: String): Boolean {
+        val nowMs = System.currentTimeMillis()
+        if (seenEventIds.containsKey(transferId)) return false
+        seenEventIds[transferId] = nowMs
+        if (seenEventIds.size > 400) {
+            seenEventIds.entries.sortedBy { it.value }.take(100).forEach { seenEventIds.remove(it.key) }
+        }
+        return true
+    }
+
+    private fun sendEncryptedPayloadToPeer(
+        peer: SyncPeerEntity,
+        payloadBody: JSONObject,
+        allowOfflineRelay: Boolean,
+    ): Boolean {
+        val ident = identity ?: return false
+        if (peer.publicKey.isBlank()) return false
+        val transferId = payloadBody.optString("transferId").ifBlank { UUID.randomUUID().toString() }
+        val nowMs = payloadBody.optLong("createdAt", System.currentTimeMillis())
+        val payload = JSONObject(payloadBody.toString())
+            .put("transferId", transferId)
+            .put("fromDeviceId", ident.deviceId)
+            .put("fromDeviceName", ident.deviceName)
+            .put("fromPlatform", ident.platform)
+            .put("createdAt", nowMs)
+        val (ctB64, nonceB64) = SyncCrypto.encryptJsonPayload(ident.privateKeyB64, peer.publicKey, payload.toString())
+
+        if (peer.lanHost.isNotBlank() && peer.lanPort > 0) {
+            val (lc, lResp) = httpJson(
+                "http://${peer.lanHost}:${peer.lanPort}/lan/transfer",
+                method = "POST",
+                body = JSONObject()
+                    .put("transferId", transferId)
+                    .put("fromDeviceId", ident.deviceId)
+                    .put("fromDeviceName", ident.deviceName)
+                    .put("fromPlatform", ident.platform)
+                    .put("ciphertextB64", ctB64)
+                    .put("nonceB64", nonceB64)
+                    .put("senderPubKeyB64", ident.publicKeyB64)
+                    .put("createdAt", nowMs),
+                useLanTimeout = true,
+            )
+            if (lc == 200 && lResp.optBoolean("ok")) return true
+        }
+
+        if (!allowOfflineRelay && !peer.online) return false
+        val reg = ensureRegistered() ?: return false
+        val (rc, _) = httpJson(
+            "${reg.relayUrl.trimEnd('/')}/api/transfers/send",
+            method = "POST",
+            token = reg.authToken,
+            body = JSONObject()
+                .put("transferId", transferId)
+                .put("toDeviceId", peer.deviceId)
+                .put("ciphertextB64", ctB64)
+                .put("nonceB64", nonceB64)
+                .put("senderPubKeyB64", ident.publicKeyB64),
+        )
+        return rc == 200 || rc == 202
+    }
+
+    fun broadcastDownloadEvent(title: String, platform: String, status: String, detail: String = "") {
+        val ident = identity ?: return
+        if (!ident.remoteNotificationsEnabled) return
+        scope.launch {
+            val peers = syncDao().listPeersOnce()
+            for (peer in peers) {
+                sendEncryptedPayloadToPeer(
+                    peer,
+                    JSONObject()
+                        .put("kind", "download_event")
+                        .put("transferId", "ev_${UUID.randomUUID()}")
+                        .put("title", title.take(160))
+                        .put("platform", platform)
+                        .put("status", status)
+                        .put("detail", detail.take(200)),
+                    allowOfflineRelay = true,
+                )
+            }
+        }
+    }
+
+    fun sendClipboardUrl(url: String, platform: String? = null, manual: Boolean = false) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        val detected = PlatformDetector.detectPlatformForUrl(clean)
+        if (!manual && detected == null) return
+        val ident = identity ?: return
+        if (!manual && !ident.remoteClipboardEnabled) return
+
+        scope.launch {
+            val peers = syncDao().listPeersOnce()
+            if (peers.isEmpty()) {
+                if (manual) _statusBanner.value = "Pair a PC first to push clipboard." to "warning"
+                return@launch
+            }
+            val platStr = platform ?: detected?.id ?: "unknown"
+            var sent = 0
+            for (peer in peers) {
+                if (
+                    sendEncryptedPayloadToPeer(
+                        peer,
+                        JSONObject()
+                            .put("kind", "clipboard_sync")
+                            .put("transferId", "clip_${UUID.randomUUID()}")
+                            .put("url", clean)
+                            .put("platform", platStr),
+                        allowOfflineRelay = false,
+                    )
+                ) {
+                    sent++
+                }
+            }
+            if (manual) {
+                _statusBanner.value = if (sent > 0) {
+                    "Pushed clipboard URL to $sent online device(s)." to "success"
+                } else {
+                    "No paired devices are online to receive Remote Clipboard." to "warning"
+                }
+            }
+        }
+    }
+
+    fun updateLocalQueueSnapshot(items: List<QueueEntity>, force: Boolean = false) {
+        if (appContext == null) return
+        val activeArr = JSONArray()
+        var activeCount = 0
+        var queuedCount = 0
+        for (it in items) {
+            if (it.status == "downloading") activeCount++
+            else if (it.status == "queued") queuedCount++
+            if ((it.status == "downloading" || it.status == "queued" || it.status == "paused") && activeArr.length() < 6) {
+                activeArr.put(
+                    JSONObject()
+                        .put("id", it.id)
+                        .put("title", it.title.take(90))
+                        .put("platform", it.platform)
+                        .put("status", it.status)
+                        .put("percent", it.percent.toDouble())
+                        .put("speedText", it.speedBps?.let { s -> formatSpeed(s) } ?: "")
+                        .put("etaText", it.etaSeconds?.let { e -> formatEta(e) } ?: "")
+                )
+            }
+        }
+        val prevActive = localTelemetrySnapshot.optInt("activeCount", 0)
+        val prevQueued = localTelemetrySnapshot.optInt("queuedCount", 0)
+        val snap = JSONObject()
+            .put("activeCount", activeCount)
+            .put("queuedCount", queuedCount)
+            .put("downloads", activeArr)
+        localTelemetrySnapshot = snap
+
+        val now = System.currentTimeMillis()
+        val important = (activeCount != prevActive) || (queuedCount != prevQueued)
+        if (!force && !important && (now - lastTelemetryPushMs) < 2000L) return
+        lastTelemetryPushMs = now
+
+        scope.launch {
+            val peers = syncDao().listPeersOnce().filter { it.online || (it.lanHost.isNotBlank() && it.lanPort > 0) }
+            for (peer in peers) {
+                sendEncryptedPayloadToPeer(
+                    peer,
+                    JSONObject(snap.toString())
+                        .put("kind", "device_status")
+                        .put("transferId", "stat_${UUID.randomUUID()}"),
+                    allowOfflineRelay = false,
+                )
+            }
+        }
+    }
+
     private suspend fun handleLanTransfer(body: JSONObject): Pair<Int, JSONObject> {
         return if (processEncryptedIncoming(body, transport = "lan")) {
             200 to JSONObject().put("ok", true).put("transferId", body.optString("transferId"))
@@ -1151,17 +1430,94 @@ object FetchSyncManager {
         val ident = identity ?: return false
 
         if (dao.hasHistoryTransfer(transferId)) return true // Deduped
+        if (seenEventIds.containsKey(transferId)) return true
 
         val ptJson = runCatching {
             SyncCrypto.decryptJsonPayload(ident.privateKeyB64, peer.publicKey, ctB64, nonceB64)
         }.getOrNull() ?: return false
 
         val decrypted = runCatching { JSONObject(ptJson) }.getOrNull() ?: return false
+        val kind = decrypted.optString("kind", "links")
+        val tsMs = decrypted.optLong("createdAt", System.currentTimeMillis())
+        val nowMs = System.currentTimeMillis()
+
+        when (kind) {
+            "download_event" -> {
+                if (!markEventSeen(transferId)) return true
+                if (ident.remoteNotificationsEnabled) {
+                    val dlTitle = decrypted.optString("title", "Download")
+                    val dlStatus = decrypted.optString("status", "completed")
+                    val detail = decrypted.optString("detail")
+                    val ctx = appContext
+                    if (ctx != null) {
+                        val header = if (dlStatus == "failed") {
+                            "Remote Download Failed · ${peer.displayName}"
+                        } else {
+                            "Remote Download Finished · ${peer.displayName}"
+                        }
+                        val msg = if (dlStatus == "failed" && detail.isNotBlank()) "$dlTitle ($detail)" else dlTitle
+                        NotificationHelper.notifyEvent(
+                            context = ctx,
+                            eventKey = "remote_dl_$transferId",
+                            title = header,
+                            message = msg,
+                            level = if (dlStatus == "failed") "error" else "success",
+                        )
+                    }
+                }
+                return true
+            }
+            "device_status" -> {
+                if (!markEventSeen(transferId)) return true
+                if (tsMs > 0L && kotlin.math.abs(nowMs - tsMs) > 90_000L) return true
+                val dArr = decrypted.optJSONArray("downloads") ?: JSONArray()
+                val dlList = (0 until dArr.length()).mapNotNull { i ->
+                    val o = dArr.optJSONObject(i) ?: return@mapNotNull null
+                    PeerDownloadStatus(
+                        id = o.optString("id"),
+                        title = o.optString("title", "Download"),
+                        platform = o.optString("platform", "unknown"),
+                        status = o.optString("status", "downloading"),
+                        percent = o.optDouble("percent", 0.0).toFloat(),
+                        speedText = o.optString("speedText"),
+                        etaText = o.optString("etaText"),
+                    )
+                }
+                val telem = PeerTelemetry(
+                    deviceId = peer.deviceId,
+                    activeCount = decrypted.optInt("activeCount", 0),
+                    queuedCount = decrypted.optInt("queuedCount", 0),
+                    downloads = dlList,
+                    updatedAtMs = nowMs,
+                )
+                _peerTelemetry.value = _peerTelemetry.value + (peer.deviceId to telem)
+                return true
+            }
+            "clipboard_sync" -> {
+                if (!markEventSeen(transferId)) return true
+                val url = decrypted.optString("url").trim()
+                if (url.isBlank()) return true
+                val plat = decrypted.optString("platform")
+                    .ifBlank { PlatformDetector.detectPlatformForUrl(url)?.id ?: "unknown" }
+                _remoteClipboard.value = RemoteClipboardEntry(
+                    transferId = transferId,
+                    url = url,
+                    platform = plat,
+                    fromDeviceId = peer.deviceId,
+                    fromDeviceName = peer.displayName,
+                    receivedAtMs = tsMs,
+                )
+                if (ident.remoteClipboardEnabled) {
+                    _pendingClipboardWrite.value = url
+                }
+                return true
+            }
+        }
+
         val arr = decrypted.optJSONArray("urls") ?: return true
         val urls = (0 until arr.length()).mapNotNull { i -> arr.optString(i).trim().takeIf { it.isNotBlank() } }
         if (urls.isEmpty()) return true
 
-        val tsMs = decrypted.optLong("createdAt", System.currentTimeMillis())
         val tsStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(tsMs))
 
         dao.upsertHistory(

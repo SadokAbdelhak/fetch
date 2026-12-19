@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -228,20 +230,82 @@ class SyncPage(QWidget):
         self._body.addLayout(top_grid)
 
         # ------------------------------------------------------------------
-        # Connected Devices Card
+        # Connected Devices Dashboard (with live active downloads + wake-up alert)
         # ------------------------------------------------------------------
         dev_card = QFrame()
         dev_card.setProperty("card", True)
         dl = QVBoxLayout(dev_card)
         dl.setContentsMargins(16, 14, 16, 14)
         dl.setSpacing(8)
-        dh = QLabel("Connected Devices")
+        dh = QLabel("Device Dashboard & Active Downloads")
         dh.setProperty("role", "heading")
         dl.addWidget(dh)
         self._peers_container = QVBoxLayout()
-        self._peers_container.setSpacing(6)
+        self._peers_container.setSpacing(8)
         dl.addLayout(self._peers_container)
         self._body.addWidget(dev_card)
+
+        # ------------------------------------------------------------------
+        # Remote Clipboard & Sync Alerts Card
+        # ------------------------------------------------------------------
+        clip_card = QFrame()
+        clip_card.setProperty("card", True)
+        cll = QVBoxLayout(clip_card)
+        cll.setContentsMargins(16, 14, 16, 14)
+        cll.setSpacing(8)
+
+        ch_row = QHBoxLayout()
+        ch = QLabel("Remote Clipboard & Alerts")
+        ch.setProperty("role", "heading")
+        ch_row.addWidget(ch)
+        ch_row.addStretch(1)
+        self._push_clip_btn = QPushButton("Push My Clipboard")
+        self._push_clip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._push_clip_btn.clicked.connect(self._on_push_my_clipboard)
+        ch_row.addWidget(self._push_clip_btn)
+        cll.addLayout(ch_row)
+
+        toggles_row = QHBoxLayout()
+        toggles_row.setSpacing(16)
+        self._remote_clip_chk = QCheckBox("Auto-sync copied media URLs across devices")
+        self._remote_clip_chk.setChecked(self._sync.identity.remote_clipboard_enabled)
+        self._remote_clip_chk.toggled.connect(self._sync.set_remote_clipboard_enabled)
+        toggles_row.addWidget(self._remote_clip_chk)
+
+        self._remote_notif_chk = QCheckBox("Send/receive remote download finish alerts")
+        self._remote_notif_chk.setChecked(self._sync.identity.remote_notifications_enabled)
+        self._remote_notif_chk.toggled.connect(self._sync.set_remote_notifications_enabled)
+        toggles_row.addWidget(self._remote_notif_chk)
+        toggles_row.addStretch(1)
+        cll.addLayout(toggles_row)
+
+        self._remote_clip_box = QFrame()
+        self._remote_clip_box.setProperty("surface", True)
+        rcb_l = QHBoxLayout(self._remote_clip_box)
+        rcb_l.setContentsMargins(12, 8, 10, 8)
+        rcb_l.setSpacing(8)
+        rcb_col = QVBoxLayout()
+        rcb_col.setSpacing(2)
+        self._remote_clip_url = ElidedPathLabel("No remote clipboard link received yet.")
+        self._remote_clip_meta = QLabel("Copy a supported URL on a paired device to sync it here.")
+        self._remote_clip_meta.setProperty("role", "muted")
+        rcb_col.addWidget(self._remote_clip_url)
+        rcb_col.addWidget(self._remote_clip_meta)
+        rcb_l.addLayout(rcb_col, 1)
+
+        self._remote_clip_an_btn = QPushButton("Analyze")
+        self._remote_clip_an_btn.setProperty("variant", "primary")
+        self._remote_clip_an_btn.setVisible(False)
+        self._remote_clip_an_btn.clicked.connect(self._on_analyze_remote_clipboard)
+        rcb_l.addWidget(self._remote_clip_an_btn)
+
+        self._remote_clip_cp_btn = QPushButton("Copy")
+        self._remote_clip_cp_btn.setVisible(False)
+        self._remote_clip_cp_btn.clicked.connect(self._on_copy_remote_clipboard)
+        rcb_l.addWidget(self._remote_clip_cp_btn)
+
+        cll.addWidget(self._remote_clip_box)
+        self._body.addWidget(clip_card)
 
         # ------------------------------------------------------------------
         # Incoming Links Card
@@ -327,7 +391,14 @@ class SyncPage(QWidget):
     def refresh_all(self) -> None:
         self._status_lbl.setText(self._sync.connection_status_label())
         self._self_name_lbl.setText(self._sync.identity.device_name)
+        self._remote_clip_chk.blockSignals(True)
+        self._remote_clip_chk.setChecked(self._sync.identity.remote_clipboard_enabled)
+        self._remote_clip_chk.blockSignals(False)
+        self._remote_notif_chk.blockSignals(True)
+        self._remote_notif_chk.setChecked(self._sync.identity.remote_notifications_enabled)
+        self._remote_notif_chk.blockSignals(False)
         self._refresh_peers()
+        self._refresh_remote_clipboard()
         self._refresh_inbox()
         self._refresh_history()
 
@@ -361,11 +432,15 @@ class SyncPage(QWidget):
             self._peers_container.addWidget(lbl)
             return
 
+        is_dark = self._palette.is_dark if self._palette else False
         for peer in peers:
             row_frame = QFrame()
             row_frame.setProperty("surface", True)
-            rl = QHBoxLayout(row_frame)
-            rl.setContentsMargins(12, 8, 10, 8)
+            outer_col = QVBoxLayout(row_frame)
+            outer_col.setContentsMargins(12, 10, 10, 10)
+            outer_col.setSpacing(8)
+
+            rl = QHBoxLayout()
             rl.setSpacing(10)
 
             info_col = QVBoxLayout()
@@ -382,6 +457,14 @@ class SyncPage(QWidget):
             info_col.addWidget(sub)
             rl.addLayout(info_col, 1)
 
+            wake_btn = QPushButton("Wake-up Alert: ON" if peer.notify_on_online else "Notify When Online")
+            wake_btn.setProperty("variant", "primary" if peer.notify_on_online else "ghost")
+            wake_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            wake_btn.clicked.connect(
+                lambda _c=False, did=peer.device_id, nxt=not peer.notify_on_online: self._sync.set_peer_notify_on_online(did, nxt)
+            )
+            rl.addWidget(wake_btn)
+
             ren_btn = QPushButton("Rename")
             ren_btn.clicked.connect(lambda _c=False, p=peer: self._on_rename_peer(p.device_id, p.display_name))
             rl.addWidget(ren_btn)
@@ -391,7 +474,78 @@ class SyncPage(QWidget):
             rem_btn.clicked.connect(lambda _c=False, did=peer.device_id: self._sync.remove_peer_async(did))
             rl.addWidget(rem_btn)
 
+            outer_col.addLayout(rl)
+
+            # Peer Live Active Downloads Telemetry
+            telem = self._sync.get_peer_telemetry(peer.device_id)
+            if telem is not None and (telem.downloads or telem.active_count > 0 or telem.queued_count > 0):
+                summary = QLabel(
+                    f"Active downloads: {telem.active_count} downloading · {telem.queued_count} queued"
+                )
+                summary.setProperty("role", "subtitle")
+                outer_col.addWidget(summary)
+                for dl in telem.downloads[:4]:
+                    dl_row = QHBoxLayout()
+                    dl_row.setSpacing(8)
+                    plat = None
+                    try:
+                        plat = PlatformId(dl.platform)
+                    except ValueError:
+                        plat = None
+                    if plat is not None:
+                        pico = QLabel()
+                        pico.setFixedSize(16, 16)
+                        pico.setPixmap(get_platform_icon(plat, 16, is_dark).pixmap(16, 16))
+                        dl_row.addWidget(pico)
+
+                    t_lbl = ElidedPathLabel(dl.title)
+                    dl_row.addWidget(t_lbl, 2)
+
+                    pbar = QProgressBar()
+                    pbar.setRange(0, 100)
+                    pbar.setValue(int(round(dl.percent)))
+                    pbar.setFixedHeight(8)
+                    pbar.setTextVisible(False)
+                    pbar.setFixedWidth(110)
+                    dl_row.addWidget(pbar)
+
+                    meta_parts = [f"{int(round(dl.percent))}%"]
+                    if dl.speed_text:
+                        meta_parts.append(dl.speed_text)
+                    if dl.eta_text:
+                        meta_parts.append(f"ETA {dl.eta_text}")
+                    if dl.status != "downloading":
+                        meta_parts = [dl.status.capitalize()]
+                    m_lbl = QLabel(" · ".join(meta_parts))
+                    m_lbl.setProperty("role", "muted")
+                    dl_row.addWidget(m_lbl)
+                    outer_col.addLayout(dl_row)
+            else:
+                idle_lbl = QLabel(
+                    "Idle — no active downloads on this device"
+                    if peer.online
+                    else "Offline — wake-up alert ready & outgoing links will queue"
+                )
+                idle_lbl.setProperty("role", "muted")
+                outer_col.addWidget(idle_lbl)
+
             self._peers_container.addWidget(row_frame)
+
+    def _refresh_remote_clipboard(self) -> None:
+        entry = self._sync.last_remote_clipboard()
+        if entry is None:
+            self._remote_clip_url.setText("No remote clipboard link received yet.")
+            self._remote_clip_meta.setText("Copy a supported URL on a paired device to sync it here.")
+            self._remote_clip_an_btn.setVisible(False)
+            self._remote_clip_cp_btn.setVisible(False)
+            return
+        self._remote_clip_url.setText(entry.url)
+        plat = detect_platform_for_url(entry.url)
+        self._remote_clip_meta.setText(
+            f"From {entry.from_device_name} · {plat.display_name if plat else 'Link'}"
+        )
+        self._remote_clip_an_btn.setVisible(True)
+        self._remote_clip_cp_btn.setVisible(True)
 
     def _refresh_inbox(self) -> None:
         self._clear_layout(self._inbox_container)
@@ -592,3 +746,24 @@ class SyncPage(QWidget):
     def _on_clear_inbox(self) -> None:
         self._sync._store.clear_inbox()
         self.refresh_all()
+
+    def _on_push_my_clipboard(self) -> None:
+        clip = QApplication.clipboard().text().strip()
+        if not clip:
+            self._banner.show_message("Clipboard is empty.", "warning")
+            return
+        urls = extract_urls_from_text(clip)
+        target = urls[0] if urls else clip
+        self._sync.send_clipboard_url_async(target, manual=True)
+
+    def _on_analyze_remote_clipboard(self) -> None:
+        entry = self._sync.last_remote_clipboard()
+        if entry is not None:
+            plat = detect_platform_for_url(entry.url)
+            self.analyze_url_requested.emit(entry.url, plat)
+
+    def _on_copy_remote_clipboard(self) -> None:
+        entry = self._sync.last_remote_clipboard()
+        if entry is not None:
+            QApplication.clipboard().setText(entry.url)
+            self._banner.show_message("Copied remote clipboard link.", "info")

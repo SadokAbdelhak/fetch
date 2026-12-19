@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="claude">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FETCH — Download for Windows &amp; Android</title>
+  <style>
+    /* Exact color tokens mirrored from src/ui/themes.py */
+    :root,
+    [data-theme="claude"] {
+      --bg-app: #FAF8F5;
+      --bg-surface: #F3EFE8;
+      --bg-card: #FFFDF9;
+      --bg-hover: #EAE3D7;
+      --border: #E5DFD3;
+      --border-strong: #D4CCC0;
+      --text-primary: #1F1E1C;
+      --text-secondary: #5B5750;
+      --text-muted: #8C857B;
+      --accent: #C96442;
+      --accent-hover: #B45434;
+      --accent-text: #FFFFFF;
+      --accent-soft: #F5E5DE;
+    }
+
+    [data-theme="classy"] {
+      --bg-app: #F3F1ED;
+      --bg-surface: #EAE6DF;
+      --bg-card: #FFFFFF;
+      --bg-hover: #DDD7CC;
+      --border: #DBD5CA;
+      --border-strong: #C7BFB2;
+      --text-primary: #22201D;
+      --text-secondary: #5A554D;
+      --text-muted: #8A8378;
+      --accent: #78624D;
+      --accent-hover: #63503E;
+      --accent-text: #FFFFFF;
+      --accent-soft: #EDE7E0;
+    }
+
+    [data-theme="minimal"] {
+      --bg-app: #FFFFFF;
+      --bg-surface: #F9FAFB;
+      --bg-card: #FFFFFF;
+      --bg-hover: #ECEEF1;
+      --border: #E5E7EB;
+      --border-strong: #D1D5DB;
+      --text-primary: #111827;
+      --text-secondary: #4B5563;
+      --text-muted: #9CA3AF;
+      --accent: #18181B;
+      --accent-hover: #2E2E33;
+      --accent-text: #FFFFFF;
+      --accent-soft: #F1F2F4;
+    }
+
+    [data-theme="dark"] {
+      --bg-app: #151619;
+      --bg-surface: #1B1D22;
+      --bg-card: #1E2026;
+      --bg-hover: #2C303A;
+      --border: #2B2F39;
+      --border-strong: #3B404E;
+      --text-primary: #ECEEF2;
+      --text-secondary: #A1A7B5;
+      --text-muted: #6E7484;
+      --accent: #6B7FE3;
+      --accent-hover: #5A6ED4;
+      --accent-text: #FFFFFF;
+      --accent-soft: #262B47;
+    }
+
+    [data-theme="midnight"] {
+      --bg-app: #0B0E14;
+      --bg-surface: #101520;
+      --bg-card: #121825;
+      --bg-hover: #1F2940;
+      --border: #1E273B;
+      --border-strong: #2C3854;
+      --text-primary: #EAF0FA;
+      --text-secondary: #97A4BC;
+      --text-muted: #606F89;
+      --accent: #4F8BFF;
+      --accent-hover: #3A77EB;
+      --accent-text: #FFFFFF;
+      --accent-soft: #172745;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      min-height: 100%;
+    }
+
+    body {
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 160ms ease, color 160ms ease;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 24px 20px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Top Bar */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-name {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .version-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background-color: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .theme-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .theme-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .theme-btn:hover {
+      background-color: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .theme-btn.active {
+      background-color: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: 0 0 0 1px var(--border);
+    }
+
+    /* Main Content */
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 40px 0 28px;
+    }
+
+    .hero {
+      text-align: center;
+      max-width: 600px;
+      margin: 0 auto 32px;
+    }
+
+    h1 {
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      margin-bottom: 8px;
+    }
+
+    .subtitle {
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .platforms-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .platform-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 6px;
+    }
+
+    /* Download Cards */
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    @media (max-width: 680px) {
+      .cards {
+        grid-template-columns: 1fr;
+      }
+      main {
+        padding: 28px 0 20px;
+      }
+    }
+
+    .card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 140ms ease, background-color 160ms ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .os-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .os-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .card h2 {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .card-desc {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 16px;
+    }
+
+    .meta-list {
+      list-style: none;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      margin-bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .meta-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .meta-label {
+      color: var(--text-muted);
+    }
+
+    .meta-val {
+      color: var(--text-primary);
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .download-btn {
+      margin-top: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 10px 16px;
+      border-radius: 8px;
+      background-color: var(--accent);
+      color: var(--accent-text);
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      transition: background-color 140ms ease;
+    }
+
+    .download-btn:hover {
+      background-color: var(--accent-hover);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding-top: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <!-- Exact FETCH app mark from src/ui/icons.py -->
+        <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="1" y="1" width="26" height="26" rx="6.7" fill="var(--accent)" />
+          <polygon points="10.9,8.4 10.9,19.6 19.9,14" fill="#FFFFFF" />
+        </svg>
+        <span class="brand-name">FETCH</span>
+        <span class="version-pill">v3.0.0</span>
+      </div>
+
+      <div class="theme-switcher" role="group" aria-label="Theme">
+        <button class="theme-btn active" data-set-theme="claude">Claude</button>
+        <button class="theme-btn" data-set-theme="classy">Classy</button>
+        <button class="theme-btn" data-set-theme="minimal">Minimal</button>
+        <button class="theme-btn" data-set-theme="dark">Dark</button>
+        <button class="theme-btn" data-set-theme="midnight">Midnight</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Download FETCH</h1>
+        <p class="subtitle">
+          Minimal, portable multi-platform media downloader and toolkit with encrypted cross-device FETCH Sync.
+        </p>
+
+        <div class="platforms-row" aria-label="Supported platforms">
+          <span class="platform-chip">
+            <svg width="13" height="10" viewBox="0 0 24 18" aria-hidden="true"><rect width="24" height="18" rx="4" fill="#FF0000"/><polygon points="9.5,4.8 9.5,13.2 16.5,9" fill="#FFF"/></svg>
+            YouTube
+          </span>
+          <span class="platform-chip">
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#111114"/><path d="M14.5 5v8.8a3.2 3.2 0 1 1-2.5-3.1V8.3a5.6 5.6 0 1 0 4.9 5.5V9.5c1.1.8 2.4 1.2 3.6 1.2V8.2c-1.8-.1-3.3-1.4-3.6-3.2h-2.4z" fill="#FFFFFF"/></svg>
+            TikTok
+          </span>
+          <span class="platform-chip">
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#D62976"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="#FFF" stroke-width="2"/><circle cx="17.3" cy="6.7" r="1.3" fill="#FFF"/></svg>
+            Instagram
+          </span>
+          <span class="platform-chip">
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#14171A"/><path d="M6.5 6h3l2.9 4.1L16 6h1.8l-4.5 5.1L18 18h-3l-3.1-4.4L8 18H6.2l4.8-5.5L6.5 6z" fill="#FFF"/></svg>
+            X
+          </span>
+          <span class="platform-chip">
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#1877F2"/><path d="M14.2 21v-7.6h2.5l.4-3h-2.9V8.5c0-.9.3-1.5 1.5-1.5h1.5V4.4c-.3 0-1.2-.1-2.3-.1-2.2 0-3.7 1.3-3.7 3.8v2.3H8.7v3h2.5V21h3z" fill="#FFF"/></svg>
+            Facebook
+          </span>
+          <span class="platform-chip">
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#FF4500"/><circle cx="12" cy="13.2" r="5.2" fill="#FFF"/><circle cx="10.1" cy="12.8" r="0.9" fill="#FF4500"/><circle cx="13.9" cy="12.8" r="0.9" fill="#FF4500"/></svg>
+            Reddit
+          </span>
+        </div>
+      </section>
+
+      <section class="cards" aria-label="Downloads">
+        <!-- Windows PC Card -->
+        <article class="card">
+          <div class="card-header">
+            <div class="os-title">
+              <div class="os-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M3 4.5l8-1.1v7.9H3V4.5zm9-1.3L21 2v9.3h-9V3.2zM3 12.7h8v7.9l-8-1.1v-6.8zm9 0h9V22l-9-1.3v-8z"/>
+                </svg>
+              </div>
+              <div>
+                <h2>FETCH for Windows</h2>
+              </div>
+            </div>
+            <span class="badge">Portable EXE</span>
+          </div>
+
+          <p class="card-desc">
+            Standalone Windows desktop utility. No installer required — keeps settings, history, and downloads locally alongside the executable.
+          </p>
+
+          <ul class="meta-list">
+            <li><span class="meta-label">File</span><span class="meta-val">FETCH.exe</span></li>
+            <li><span class="meta-label">Size</span><span class="meta-val">56.4 MB</span></li>
+            <li><span class="meta-label">Compatibility</span><span class="meta-val">Windows 10 / 11 (64-bit)</span></li>
+          </ul>
+
+          <a class="download-btn" href="../dist/FETCH/FETCH.exe" download="FETCH.exe">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            Download FETCH.exe
+          </a>
+        </article>
+
+        <!-- Android APK Card -->
+        <article class="card">
+          <div class="card-header">
+            <div class="os-title">
+              <div class="os-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.43 11.43 0 0 0-8.94 0L5.65 5.67c-.19-.29-.55-.38-.84-.22-.3.16-.42.54-.26.85l1.84 3.18C4.83 10.67 3.74 12.69 3.55 15h16.9c-.19-2.31-1.28-4.33-2.85-5.52zM9 12.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8zm6 0a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
+                </svg>
+              </div>
+              <div>
+                <h2>FETCH for Android</h2>
+              </div>
+            </div>
+            <span class="badge">Signed APK</span>
+          </div>
+
+          <p class="card-desc">
+            Native Kotlin &amp; Jetpack Compose app with bundled yt-dlp, FFmpeg, Share-to-FETCH, background downloads, and QR Sync.
+          </p>
+
+          <ul class="meta-list">
+            <li><span class="meta-label">File</span><span class="meta-val">app-release.apk</span></li>
+            <li><span class="meta-label">Size</span><span class="meta-val">223.4 MB</span></li>
+            <li><span class="meta-label">Compatibility</span><span class="meta-val">Android 8.0+ (API 26+)</span></li>
+          </ul>
+
+          <a class="download-btn" href="../android/app/build/outputs/apk/release/app-release.apk" download="FETCH-v3.0.0.apk">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            Download Android APK
+          </a>
+        </article>
+      </section>
+    </main>
+
+    <footer>
+      <span>Only download publicly accessible media you have permission to save.</span>
+      <span>PC: run FETCH.exe &middot; Android: open APK and allow unknown apps if prompted</span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const buttons = document.querySelectorAll("[data-set-theme]");
+
+      function applyTheme(id) {
+        root.setAttribute("data-theme", id);
+        buttons.forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-theme") === id);
+        });
+        try {
+          localStorage.setItem("fetch_web_theme", id);
+        } catch (_err) {}
+      }
+
+      buttons.forEach((btn) => {
+        btn.addEventListener("click", () => applyTheme(btn.getAttribute("data-set-theme")));
+      });
+
+      try {
+        const saved = localStorage.getItem("fetch_web_theme");
+        if (saved) applyTheme(saved);
+      } catch (_err) {}
+    })();
+  </script>
+</body>
+</html>

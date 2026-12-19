@@ -5,18 +5,20 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.core.models import PlatformId, format_speed
-from src.core.platform_detector import extract_urls_from_text
-from src.ui.icons import get_platform_icon
+from src.core.platform_detector import detect_platform_for_url, extract_urls_from_text
+from src.ui.icons import get_platform_icon, get_ui_icon
 from src.ui.themes import ThemePalette
 
 _PLATFORM_DESCRIPTIONS: dict[PlatformId, str] = {
@@ -40,6 +42,7 @@ class HomePage(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._tile_buttons: dict[PlatformId, QPushButton] = {}
+        self._palette: ThemePalette | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -68,7 +71,46 @@ class HomePage(QWidget):
         sub.setWordWrap(True)
         center_layout.addWidget(sub)
 
-        center_layout.addSpacing(20)
+        center_layout.addSpacing(14)
+
+        # Quick URL Bar with automatic source detection
+        quick_bar = QFrame()
+        quick_bar.setProperty("surface", True)
+        qbl = QHBoxLayout(quick_bar)
+        qbl.setContentsMargins(10, 8, 10, 8)
+        qbl.setSpacing(8)
+
+        self._detected_icon = QLabel()
+        self._detected_icon.setFixedSize(20, 20)
+        self._detected_icon.setVisible(False)
+        qbl.addWidget(self._detected_icon)
+
+        self._quick_input = QLineEdit()
+        self._quick_input.setPlaceholderText("Paste a URL here to auto-detect platform (or press Enter)...")
+        self._quick_input.textChanged.connect(self._on_quick_text_changed)
+        self._quick_input.returnPressed.connect(self._on_quick_analyze)
+        qbl.addWidget(self._quick_input, 1)
+
+        self._detected_badge = QLabel("")
+        self._detected_badge.setProperty("role", "accent-badge")
+        self._detected_badge.setVisible(False)
+        qbl.addWidget(self._detected_badge)
+
+        self._quick_paste_btn = QPushButton("Paste")
+        self._quick_paste_btn.setProperty("variant", "ghost")
+        self._quick_paste_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quick_paste_btn.clicked.connect(self._on_quick_paste)
+        qbl.addWidget(self._quick_paste_btn)
+
+        self._quick_go_btn = QPushButton("Analyze")
+        self._quick_go_btn.setProperty("variant", "primary")
+        self._quick_go_btn.setEnabled(False)
+        self._quick_go_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quick_go_btn.clicked.connect(self._on_quick_analyze)
+        qbl.addWidget(self._quick_go_btn)
+
+        center_layout.addWidget(quick_bar)
+        center_layout.addSpacing(14)
 
         grid = QGridLayout()
         grid.setSpacing(12)
@@ -182,10 +224,58 @@ class HomePage(QWidget):
         self._active_bar.setVisible(True)
 
     def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self._quick_paste_btn.setIcon(get_ui_icon("paste", palette.text_secondary, 13))
         for platform, btn in self._tile_buttons.items():
             for lbl in btn.findChildren(QLabel):
                 if lbl.property("platform_icon") == platform.value:
                     lbl.setPixmap(get_platform_icon(platform, 34, palette.is_dark).pixmap(34, 34))
+        self._on_quick_text_changed(self._quick_input.text())
+
+    def _on_quick_paste(self) -> None:
+        clip = QApplication.clipboard().text().strip()
+        if clip:
+            self._quick_input.setText(clip)
+
+    def _on_quick_text_changed(self, text: str) -> None:
+        urls = extract_urls_from_text(text)
+        is_dark = self._palette.is_dark if self._palette else False
+        if not urls:
+            self._detected_icon.setVisible(False)
+            self._detected_badge.setVisible(False)
+            self._quick_go_btn.setText("Analyze")
+            self._quick_go_btn.setEnabled(False)
+            return
+
+        if len(urls) > 1:
+            self._detected_icon.setVisible(False)
+            self._detected_badge.setText(f"Batch ({len(urls)} URLs)")
+            self._detected_badge.setVisible(True)
+            self._quick_go_btn.setText(f"Analyze {len(urls)}")
+            self._quick_go_btn.setEnabled(True)
+            return
+
+        plat = detect_platform_for_url(urls[0])
+        if plat is not None:
+            self._detected_icon.setPixmap(get_platform_icon(plat, 18, is_dark).pixmap(18, 18))
+            self._detected_icon.setVisible(True)
+            self._detected_badge.setText(f"{plat.display_name} detected")
+            self._detected_badge.setVisible(True)
+            self._quick_go_btn.setText(f"Analyze {plat.display_name}")
+            self._quick_go_btn.setEnabled(True)
+        else:
+            self._detected_icon.setVisible(False)
+            self._detected_badge.setText("Unsupported URL")
+            self._detected_badge.setVisible(True)
+            self._quick_go_btn.setText("Analyze")
+            self._quick_go_btn.setEnabled(True)
+
+    def _on_quick_analyze(self) -> None:
+        urls = extract_urls_from_text(self._quick_input.text())
+        if not urls:
+            return
+        self._quick_input.clear()
+        self.urls_dropped.emit(urls)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         md = event.mimeData()

@@ -145,6 +145,17 @@ class MainActivity : ComponentActivity() {
             )
             val sharedText by sharedTextState.collectAsState()
             val clipboardPrompt by clipboardPromptState.collectAsState()
+            val pendingRemoteClip by FetchSyncManager.pendingClipboardWrite.collectAsState()
+
+            androidx.compose.runtime.LaunchedEffect(pendingRemoteClip) {
+                val remoteUrl = pendingRemoteClip ?: return@LaunchedEffect
+                lastPromptedClipboardUrl = remoteUrl
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("FETCH Sync", remoteUrl))
+                }
+                FetchSyncManager.consumePendingClipboardWrite()
+            }
 
             FetchTheme(themeId = settings.themeId) {
                 FetchAppShell(
@@ -191,6 +202,7 @@ class MainActivity : ComponentActivity() {
             if (firstUrl != lastPromptedClipboardUrl) {
                 lastPromptedClipboardUrl = firstUrl
                 clipboardPromptState.value = platform to firstUrl
+                FetchSyncManager.sendClipboardUrl(firstUrl, platform.id)
             }
         }
     }

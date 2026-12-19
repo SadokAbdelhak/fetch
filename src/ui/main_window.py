@@ -37,8 +37,12 @@ from src.core.models import (
 from src.core.platform_detector import detect_platform_for_url, extract_urls_from_text
 from src.core.queue_manager import DownloadQueueManager
 from src.core.settings_store import SettingsStore
-from src.core.sync_manager import FetchSyncManager
-from src.core.sync_store import SyncInboxItem
+from src.core.sync_manager import (
+    FetchSyncManager,
+    RemoteClipboardEntry,
+    RemoteDownloadNotification,
+)
+from src.core.sync_store import SyncInboxItem, SyncPeer
 from src.ui.clipboard_watcher import ClipboardWatcher
 from src.ui.file_actions import open_folder_in_os
 from src.ui.icons import get_app_logo_pixmap, get_platform_icon, get_ui_icon
@@ -101,8 +105,10 @@ class MainWindow(QMainWindow):
         self._notifications.set_enabled(self._settings.desktop_notifications_enabled)
         self._notifications.open_app_requested.connect(self._bring_to_front)
 
+        self._clipboard_allowed = enable_clipboard
         self._clipboard = ClipboardWatcher(
-            enabled=enable_clipboard and self._settings.clipboard_monitoring_enabled,
+            enabled=enable_clipboard
+            and (self._settings.clipboard_monitoring_enabled or self._sync.identity.remote_clipboard_enabled),
             parent=self,
         )
         self._clipboard.url_detected.connect(self._on_clipboard_url_detected)
@@ -301,6 +307,9 @@ class MainWindow(QMainWindow):
         )
         self._sync_page.analyze_url_requested.connect(self._on_sync_analyze_url)
         self._sync.incoming_link_received.connect(self._on_sync_incoming_received)
+        self._sync.remote_download_notified.connect(self._on_sync_remote_download_notified)
+        self._sync.remote_clipboard_received.connect(self._on_sync_remote_clipboard_received)
+        self._sync.peer_came_online.connect(self._on_sync_peer_came_online)
         self._sync.pairing_request_received.connect(self._on_sync_pairing_prompt_global)
 
         self._converter_page.conversion_finished.connect(self._on_conversion_finished)
@@ -310,6 +319,8 @@ class MainWindow(QMainWindow):
         self._settings_page.settings_changed.connect(self._on_settings_saved)
 
         self._queue.queue_changed.connect(self._refresh_queue_indicators)
+        self._queue.queue_changed.connect(lambda: self._sync.update_local_queue_telemetry(self._queue.items(), force=True))
+        self._queue.item_updated.connect(lambda _id: self._sync.update_local_queue_telemetry(self._queue.items(), force=False))
         self._queue.network_usage_updated.connect(lambda _bps: self._refresh_queue_indicators())
         self._queue.item_completed.connect(self._on_queue_item_completed)
         self._queue.item_failed.connect(self._on_queue_item_failed)
@@ -378,7 +389,10 @@ class MainWindow(QMainWindow):
         self._settings = settings
         self._settings_store.save(settings)
         self._queue.update_settings(settings)
-        self._clipboard.set_enabled(settings.clipboard_monitoring_enabled)
+        self._clipboard.set_enabled(
+            self._clipboard_allowed
+            and (settings.clipboard_monitoring_enabled or self._sync.identity.remote_clipboard_enabled)
+        )
         self._notifications.set_enabled(settings.desktop_notifications_enabled)
 
         self._platform_page.apply_settings(settings)
@@ -424,6 +438,11 @@ class MainWindow(QMainWindow):
             level="success",
             file_path=str(result.output_file) if result.output_file else None,
         )
+        self._sync.broadcast_download_event_async(
+            title=fname,
+            platform=analysis.platform.value,
+            status="completed",
+        )
 
     def _on_direct_download_failed(self, analysis: MediaAnalysis, result: DownloadResult) -> None:
         self._notifications.notify(
@@ -431,6 +450,12 @@ class MainWindow(QMainWindow):
             title="Download Failed",
             message=f"{analysis.title}: {result.error_message or 'Download failed'}",
             level="error",
+        )
+        self._sync.broadcast_download_event_async(
+            title=analysis.title,
+            platform=analysis.platform.value,
+            status="failed",
+            detail=result.error_message or "Download failed",
         )
 
     def _on_queue_item_completed(self, item: QueueItem, result: DownloadResult) -> None:
@@ -444,6 +469,11 @@ class MainWindow(QMainWindow):
             level="success",
             file_path=str(result.output_file) if result.output_file else None,
         )
+        self._sync.broadcast_download_event_async(
+            title=fname,
+            platform=item.request.analysis.platform.value,
+            status="completed",
+        )
         if self._settings.auto_open_folder:
             open_folder_in_os(result.output_file, result.output_dir)
 
@@ -454,6 +484,12 @@ class MainWindow(QMainWindow):
             title="Download Failed",
             message=f"{item.request.analysis.title}: {result.error_message or 'Failed'}",
             level="error",
+        )
+        self._sync.broadcast_download_event_async(
+            title=item.request.analysis.title,
+            platform=item.request.analysis.platform.value,
+            status="failed",
+            detail=result.error_message or "Failed",
         )
 
     def _on_batch_completed(self, batch_id: str, succeeded: int, failed: int) -> None:
@@ -485,6 +521,10 @@ class MainWindow(QMainWindow):
     # Clipboard Detection & Global Drag-and-Drop Routing
     # ------------------------------------------------------------------
     def _on_clipboard_url_detected(self, url: str, platform: PlatformId) -> None:
+        if self._sync.identity.remote_clipboard_enabled:
+            self._sync.send_clipboard_url_async(url, platform.value)
+        if not self._settings.clipboard_monitoring_enabled:
+            return
         self._pending_clipboard_url = (url, platform)
         palette = get_theme(self._settings.theme)
         self._clip_icon_lbl.setPixmap(get_platform_icon(platform, 18, palette.is_dark).pixmap(18, 18))
@@ -622,6 +662,41 @@ class MainWindow(QMainWindow):
 
     def _on_sync_pairing_prompt_global(self, _payload: dict) -> None:
         self._navigate_to("sync")
+
+    def _on_sync_remote_download_notified(self, notif: RemoteDownloadNotification) -> None:
+        is_err = notif.status == "failed"
+        title = (
+            f"Remote Download Failed · {notif.from_device_name}"
+            if is_err
+            else f"Remote Download Finished · {notif.from_device_name}"
+        )
+        msg = f"{notif.title} ({notif.detail})" if is_err and notif.detail else notif.title
+        self._notifications.notify(
+            event_key=f"remote_dl:{notif.transfer_id}",
+            title=title,
+            message=msg,
+            level="error" if is_err else "success",
+        )
+
+    def _on_sync_remote_clipboard_received(self, entry: RemoteClipboardEntry) -> None:
+        if self._sync.identity.remote_clipboard_enabled:
+            self._clipboard.suppress_next(entry.url)
+            QApplication.clipboard().setText(entry.url)
+        short = entry.url if len(entry.url) <= 60 else f"{entry.url[:57]}..."
+        self._notifications.notify(
+            event_key=f"remote_clip:{entry.transfer_id}",
+            title=f"Remote Clipboard · {entry.from_device_name}",
+            message=f"Ready to paste: {short}",
+            level="info",
+        )
+
+    def _on_sync_peer_came_online(self, peer: SyncPeer) -> None:
+        self._notifications.notify(
+            event_key=f"wake:{peer.device_id}:{peer.last_seen}",
+            title="Device Back Online",
+            message=f"{peer.display_name} is back online.",
+            level="info",
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._queue.shutdown()

@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Sync
@@ -31,9 +33,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -83,6 +88,8 @@ fun SyncScreen(
     val pairingSession by FetchSyncManager.pairingSession.collectAsState()
     val pendingAuth by FetchSyncManager.pendingAuthRequest.collectAsState()
     val banner by FetchSyncManager.statusBanner.collectAsState()
+    val peerTelemetry by FetchSyncManager.peerTelemetry.collectAsState()
+    val remoteClipboard by FetchSyncManager.remoteClipboard.collectAsState()
 
     val peers by FetchSyncManager.observePeers(context).collectAsState(initial = emptyList())
     val inbox by FetchSyncManager.observeInbox(context).collectAsState(initial = emptyList())
@@ -458,9 +465,14 @@ fun SyncScreen(
             }
         }
 
-        // Connected Devices
+        // Connected Devices Dashboard + Active Downloads + Wake-Up Reminder
         item {
-            Text("Connected Devices (${peers.size})", color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "Device Dashboard (${peers.size})",
+                color = c.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
         if (peers.isEmpty()) {
             item {
@@ -470,6 +482,7 @@ fun SyncScreen(
             }
         } else {
             items(peers, key = { it.deviceId }) { peer ->
+                val telem = peerTelemetry[peer.deviceId]
                 FetchCard(contentPadding = PaddingValues(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -482,9 +495,27 @@ fun SyncScreen(
                                     if (peer.lanHost.isNotBlank() && peer.lanPort > 0) {
                                         append(" · LAN ${peer.lanHost}:${peer.lanPort}")
                                     }
+                                    if (peer.notifyOnOnline) {
+                                        append(" · Wake-up Alert ON")
+                                    }
                                 },
                                 color = c.textMuted,
                                 fontSize = 11.sp,
+                            )
+                        }
+                        IconButton(
+                            onClick = { FetchSyncManager.setNotifyOnOnline(peer.deviceId, !peer.notifyOnOnline) },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (peer.notifyOnOnline) {
+                                    Icons.Outlined.NotificationsActive
+                                } else {
+                                    Icons.Outlined.NotificationsNone
+                                },
+                                contentDescription = "Notify when online",
+                                tint = if (peer.notifyOnOnline) c.accent else c.textMuted,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                         IconButton(
@@ -501,6 +532,150 @@ fun SyncScreen(
                             modifier = Modifier.size(34.dp),
                         ) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove", tint = c.error, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    if (telem != null && (telem.downloads.isNotEmpty() || telem.activeCount > 0 || telem.queuedCount > 0)) {
+                        Text(
+                            text = "Active downloads: ${telem.activeCount} running · ${telem.queuedCount} queued",
+                            color = c.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        telem.downloads.take(4).forEach { dl ->
+                            val dlPlat = PlatformId.entries.firstOrNull { it.id == dl.platform }
+                            Spacer(Modifier.height(4.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                dlPlat?.let {
+                                    PlatformIcon(platform = it, size = 14.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = dl.title,
+                                    color = c.textPrimary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = buildString {
+                                        append("${dl.percent.toInt()}%")
+                                        if (dl.speedText.isNotBlank()) append(" · ${dl.speedText}")
+                                        if (dl.etaText.isNotBlank()) append(" · ${dl.etaText}")
+                                    },
+                                    color = c.textMuted,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            LinearProgressIndicator(
+                                progress = { (dl.percent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                                color = c.accent,
+                                trackColor = c.border,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (peer.online) {
+                                "Idle — no active downloads on this device"
+                            } else {
+                                "Offline — wake-up reminder & offline queue ready"
+                            },
+                            color = c.textMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Remote Clipboard & Sync Alerts
+        item {
+            FetchCard {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Remote Clipboard & Alerts",
+                        color = c.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    FetchSecondaryButton(
+                        text = "Push Clipboard",
+                        onClick = {
+                            val clip = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clip.isBlank()) return@FetchSecondaryButton
+                            val first = PlatformDetector.extractUrlsFromText(clip).firstOrNull() ?: clip
+                            FetchSyncManager.sendClipboardUrl(first, manual = true)
+                        },
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Remote Clipboard", color = c.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("Sync copied media URLs with online devices", color = c.textMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = identity?.remoteClipboardEnabled ?: true,
+                        onCheckedChange = { FetchSyncManager.setRemoteClipboardEnabled(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = c.accent),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Remote Download Alerts", color = c.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("Notify paired devices when downloads finish", color = c.textMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = identity?.remoteNotificationsEnabled ?: true,
+                        onCheckedChange = { FetchSyncManager.setRemoteNotificationsEnabled(it) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = c.accent),
+                    )
+                }
+
+                remoteClipboard?.let { rc ->
+                    Spacer(Modifier.height(8.dp))
+                    val plat = PlatformDetector.detectPlatformForUrl(rc.url)
+                    FetchSurface {
+                        Text(
+                            text = "Clipboard from ${rc.fromDeviceName} · ${plat?.displayName ?: "Link"}",
+                            color = c.textMuted,
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = rc.url,
+                            color = c.textPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FetchPrimaryButton(
+                                text = "Analyze",
+                                onClick = { onAnalyzeUrl(plat, rc.url) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FetchSecondaryButton(
+                                text = "Copy",
+                                onClick = { clipboard.setText(AnnotatedString(rc.url)) },
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }

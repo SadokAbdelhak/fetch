@@ -25,6 +25,7 @@ class SyncPeer:
     lan_port: int = 0
     online: bool = False
     last_seen: int = 0
+    notify_on_online: bool = False
 
     @property
     def display_name(self) -> str:
@@ -101,7 +102,8 @@ class SyncStore:
                     lan_host TEXT NOT NULL DEFAULT '',
                     lan_port INTEGER NOT NULL DEFAULT 0,
                     online INTEGER NOT NULL DEFAULT 0,
-                    last_seen INTEGER NOT NULL DEFAULT 0
+                    last_seen INTEGER NOT NULL DEFAULT 0,
+                    notify_on_online INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS sync_inbox (
@@ -140,18 +142,28 @@ class SyncStore:
                 );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sync_peers)").fetchall()}
+            if "notify_on_online" not in cols:
+                conn.execute("ALTER TABLE sync_peers ADD COLUMN notify_on_online INTEGER NOT NULL DEFAULT 0")
             conn.commit()
 
     # ------------------------------------------------------------------
     # Peers
     # ------------------------------------------------------------------
-    def upsert_peers_from_relay(self, remote_peers: list[dict]) -> None:
+    def upsert_peers_from_relay(self, remote_peers: list[dict]) -> list[SyncPeer]:
+        """Sync peer list from relay and return peers that transitioned offline -> online with wake-up enabled."""
         remote_ids = {str(p.get("deviceId") or "") for p in remote_peers if p.get("deviceId")}
+        woke_up: list[SyncPeer] = []
         with self._lock, self._conn() as conn:
+            prev_map = {
+                str(r["device_id"]): (bool(r["online"]), bool(r["notify_on_online"]))
+                for r in conn.execute("SELECT device_id, online, notify_on_online FROM sync_peers").fetchall()
+            }
             for p in remote_peers:
                 did = str(p.get("deviceId") or "").strip()
                 if not did:
                     continue
+                is_online = bool(p.get("online"))
                 conn.execute(
                     """
                     INSERT INTO sync_peers (device_id, device_name, custom_name, platform, public_key, link_id, lan_host, lan_port, online, last_seen)
@@ -174,16 +186,22 @@ class SyncStore:
                         str(p.get("linkId") or ""),
                         str(p.get("lanHost") or ""),
                         int(p.get("lanPort") or 0),
-                        1 if p.get("online") else 0,
+                        1 if is_online else 0,
                         int(p.get("lastSeen") or 0),
                     ),
                 )
+                prev = prev_map.get(did)
+                if prev is not None and not prev[0] and is_online and prev[1]:
+                    row = conn.execute("SELECT * FROM sync_peers WHERE device_id = ?", (did,)).fetchone()
+                    if row is not None:
+                        woke_up.append(self._row_to_peer(row))
             # Remove peers revoked elsewhere
             existing_rows = conn.execute("SELECT device_id, link_id FROM sync_peers").fetchall()
             for r in existing_rows:
                 if r["device_id"] not in remote_ids and not str(r["link_id"]).startswith("lan-"):
                     conn.execute("DELETE FROM sync_peers WHERE device_id = ?", (r["device_id"],))
             conn.commit()
+        return woke_up
 
     def upsert_peer(self, peer: SyncPeer) -> None:
         with self._lock, self._conn() as conn:
@@ -216,8 +234,21 @@ class SyncStore:
             )
             conn.commit()
 
-    def set_peer_presence(self, device_id: str, online: bool, lan_host: str = "", lan_port: int = 0, last_seen: int = 0) -> None:
+    def set_peer_presence(
+        self,
+        device_id: str,
+        online: bool,
+        lan_host: str = "",
+        lan_port: int = 0,
+        last_seen: int = 0,
+    ) -> SyncPeer | None:
+        """Update peer presence; returns the SyncPeer if it transitioned offline -> online with wake-up enabled."""
+        woke_peer: SyncPeer | None = None
         with self._lock, self._conn() as conn:
+            prev = conn.execute(
+                "SELECT online, notify_on_online FROM sync_peers WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
             conn.execute(
                 """
                 UPDATE sync_peers
@@ -228,6 +259,19 @@ class SyncStore:
                 WHERE device_id = ?
                 """,
                 (1 if online else 0, lan_host, lan_host, lan_port, lan_port, last_seen, last_seen, device_id),
+            )
+            if prev is not None and not bool(prev["online"]) and online and bool(prev["notify_on_online"]):
+                row = conn.execute("SELECT * FROM sync_peers WHERE device_id = ?", (device_id,)).fetchone()
+                if row is not None:
+                    woke_peer = self._row_to_peer(row)
+            conn.commit()
+        return woke_peer
+
+    def set_peer_notify_on_online(self, device_id: str, enabled: bool) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE sync_peers SET notify_on_online = ? WHERE device_id = ?",
+                (1 if enabled else 0, device_id),
             )
             conn.commit()
 
@@ -268,6 +312,7 @@ class SyncStore:
             lan_port=int(r["lan_port"] or 0),
             online=bool(r["online"]),
             last_seen=int(r["last_seen"] or 0),
+            notify_on_online=bool(r["notify_on_online"]) if "notify_on_online" in r.keys() else False,
         )
 
     # ------------------------------------------------------------------

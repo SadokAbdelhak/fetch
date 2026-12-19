@@ -32,6 +32,8 @@ class DeviceIdentity:
     relay_url: str
     auth_token: str = ""
     registered_relay_url: str = ""
+    remote_clipboard_enabled: bool = True
+    remote_notifications_enabled: bool = True
 
 
 def _default_device_name() -> str:
@@ -68,6 +70,8 @@ def load_or_create_identity(identity_path: Path, default_relay_url: str) -> Devi
                     relay_url=str(raw.get("relay_url") or default_relay_url),
                     auth_token=str(raw.get("auth_token") or ""),
                     registered_relay_url=str(raw.get("registered_relay_url") or ""),
+                    remote_clipboard_enabled=bool(raw.get("remote_clipboard_enabled", True)),
+                    remote_notifications_enabled=bool(raw.get("remote_notifications_enabled", True)),
                 )
         except (OSError, ValueError):
             pass
@@ -96,6 +100,8 @@ def save_identity(identity_path: Path, ident: DeviceIdentity) -> None:
         "relay_url": ident.relay_url,
         "auth_token": ident.auth_token,
         "registered_relay_url": ident.registered_relay_url,
+        "remote_clipboard_enabled": ident.remote_clipboard_enabled,
+        "remote_notifications_enabled": ident.remote_notifications_enabled,
     }
     tmp = identity_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")

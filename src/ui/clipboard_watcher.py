@@ -17,6 +17,7 @@ class ClipboardWatcher(QObject):
         super().__init__(parent)
         self._enabled = enabled
         self._last_seen_text = ""
+        self._suppressed_text = ""
 
         cb = QApplication.clipboard()
         if cb is not None:
@@ -26,6 +27,12 @@ class ClipboardWatcher(QObject):
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
 
+    def suppress_next(self, text: str) -> None:
+        """Prevent re-broadcasting a URL just written by Remote Clipboard."""
+        clean = text.strip()
+        self._suppressed_text = clean
+        self._last_seen_text = clean
+
     def _on_clipboard_changed(self) -> None:
         if not self._enabled:
             return
@@ -33,6 +40,10 @@ class ClipboardWatcher(QObject):
         if cb is None:
             return
         text = (cb.text() or "").strip()
+        if text and text == self._suppressed_text:
+            self._suppressed_text = ""
+            self._last_seen_text = text
+            return
         if not text or text == self._last_seen_text or "\n" in text or len(text) > 600:
             return
         self._last_seen_text = text
