@@ -1,1 +1,1 @@
-"""Desktop GUI components built with CustomTkinter."""
+"""PySide6 desktop GUI package."""

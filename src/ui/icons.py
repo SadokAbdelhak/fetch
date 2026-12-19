@@ -1,143 +1,240 @@
-"""High-DPI anti-aliased vector-style icons rendered via Pillow."""
+"""Vector QPainter icons for all 6 supported platforms and monochrome UI controls."""
 
 from __future__ import annotations
 
-import math
 from functools import lru_cache
 
-import customtkinter as ctk
-from PIL import Image, ImageDraw
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 
-from src.ui.theme import Palette
+from src.core.models import PlatformId
 
 
-def _new_canvas(size: int, scale: int = 4) -> tuple[Image.Image, ImageDraw.ImageDraw, int]:
-    px = size * scale
-    img = Image.new("RGBA", (px, px), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    return img, draw, scale
-
-
-def _finalize(img: Image.Image, size: int) -> ctk.CTkImage:
-    resized = img.resize((size, size), Image.Resampling.LANCZOS)
-    return ctk.CTkImage(light_image=resized, dark_image=resized, size=(size, size))
+def _new_pixmap(size: int, dpr: int = 2) -> tuple[QPixmap, QPainter, int]:
+    px = size * dpr
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(dpr)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    return pm, painter, size
 
 
 @lru_cache(maxsize=64)
-def get_icon(name: str, color: str = Palette.TEXT_PRIMARY, size: int = 16) -> ctk.CTkImage:
-    """Return a cached, anti-aliased CTkImage icon."""
-    img, d, s = _new_canvas(size)
-    w = max(2, int(round(1.8 * s)))
-    p = size * s
+def get_app_logo_pixmap(accent_hex: str, size: int = 28) -> QPixmap:
+    pm, p, s = _new_pixmap(size)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(accent_hex))
+    p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.24, s * 0.24)
 
-    if name == "logo":
-        # Rounded gradient-like indigo/coral badge with crisp play triangle
-        d.rounded_rectangle([1 * s, 1 * s, p - 1 * s, p - 1 * s], radius=int(7 * s), fill=Palette.ACCENT)
-        tri = [
-            (p * 0.40, p * 0.30),
-            (p * 0.40, p * 0.70),
-            (p * 0.72, p * 0.50),
-        ]
-        d.polygon(tri, fill="#FFFFFF")
+    # Subtle minimal waveform/play glyph
+    p.setBrush(QColor("#FFFFFF"))
+    path = QPainterPath()
+    path.moveTo(s * 0.39, s * 0.30)
+    path.lineTo(s * 0.39, s * 0.70)
+    path.lineTo(s * 0.71, s * 0.50)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.end()
+    return pm
+
+
+@lru_cache(maxsize=64)
+def get_platform_pixmap(platform: PlatformId, size: int = 32, dark_surface: bool = False) -> QPixmap:
+    """Draw a crisp, recognizable icon for each supported platform."""
+    pm, p, s = _new_pixmap(size)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    if platform == PlatformId.YOUTUBE:
+        # Rounded red badge + white play triangle
+        p.setBrush(QColor("#FF0000"))
+        p.drawRoundedRect(QRectF(1, s * 0.14, s - 2, s * 0.72), s * 0.20, s * 0.20)
+        p.setBrush(QColor("#FFFFFF"))
+        tri = QPainterPath()
+        tri.moveTo(s * 0.41, s * 0.34)
+        tri.lineTo(s * 0.41, s * 0.66)
+        tri.lineTo(s * 0.67, s * 0.50)
+        tri.closeSubpath()
+        p.drawPath(tri)
+
+    elif platform == PlatformId.TIKTOK:
+        p.setBrush(QColor("#111114"))
+        p.setPen(QPen(QColor("#2E323D" if dark_surface else "#111114"), 1))
+        p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.24, s * 0.24)
+
+        def draw_note(dx: float, dy: float, color: str) -> None:
+            pen = QPen(QColor(color), max(1.8, s * 0.10), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            # Stem + upper flag + lower hook
+            path = QPainterPath()
+            path.moveTo(s * 0.55 + dx, s * 0.24 + dy)
+            path.lineTo(s * 0.55 + dx, s * 0.64 + dy)
+            path.arcTo(QRectF(s * 0.31 + dx, s * 0.52 + dy, s * 0.24, s * 0.24), 0, -250)
+            p.drawPath(path)
+            flag = QPainterPath()
+            flag.moveTo(s * 0.55 + dx, s * 0.24 + dy)
+            flag.quadTo(s * 0.58 + dx, s * 0.38 + dy, s * 0.72 + dx, s * 0.39 + dy)
+            p.drawPath(flag)
+
+        draw_note(-s * 0.035, -s * 0.025, "#25F4EE")
+        draw_note(s * 0.035, s * 0.025, "#FE2C55")
+        draw_note(0.0, 0.0, "#FFFFFF")
+
+    elif platform == PlatformId.INSTAGRAM:
+        grad = QLinearGradient(0, s, s, 0)
+        grad.setColorAt(0.0, QColor("#F58529"))
+        grad.setColorAt(0.45, QColor("#DD2A7B"))
+        grad.setColorAt(1.0, QColor("#8134AF"))
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.26, s * 0.26)
+
+        pen = QPen(QColor("#FFFFFF"), max(1.6, s * 0.075))
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        inset = s * 0.22
+        p.drawRoundedRect(QRectF(inset, inset, s - 2 * inset, s - 2 * inset), s * 0.16, s * 0.16)
+        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.14, s * 0.14)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(s * 0.67, s * 0.33), s * 0.045, s * 0.045)
+
+    elif platform == PlatformId.TWITTER:
+        p.setBrush(QColor("#0F1419"))
+        p.setPen(QPen(QColor("#2E3440" if dark_surface else "#0F1419"), 1))
+        p.drawRoundedRect(QRectF(1, 1, s - 2, s - 2), s * 0.24, s * 0.24)
+
+        # Clean X mark
+        pen = QPen(QColor("#FFFFFF"), max(1.8, s * 0.085), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.29, s * 0.27), QPointF(s * 0.65, s * 0.73))
+        p.drawLine(QPointF(s * 0.35, s * 0.27), QPointF(s * 0.71, s * 0.73))
+        p.drawLine(QPointF(s * 0.69, s * 0.27), QPointF(s * 0.29, s * 0.73))
+
+    elif platform == PlatformId.FACEBOOK:
+        p.setBrush(QColor("#1877F2"))
+        p.drawEllipse(QRectF(1, 1, s - 2, s - 2))
+        p.setPen(QColor("#FFFFFF"))
+        font = QFont("Segoe UI", int(s * 0.58), QFont.Weight.Bold)
+        p.setFont(font)
+        p.drawText(QRectF(0, s * 0.06, s, s), Qt.AlignmentFlag.AlignCenter, "f")
+
+    elif platform == PlatformId.REDDIT:
+        p.setBrush(QColor("#FF4500"))
+        p.drawEllipse(QRectF(1, 1, s - 2, s - 2))
+        # Snoo silhouette
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QPointF(s * 0.50, s * 0.57), s * 0.26, s * 0.19)
+        # Ears
+        p.drawEllipse(QPointF(s * 0.23, s * 0.50), s * 0.065, s * 0.065)
+        p.drawEllipse(QPointF(s * 0.77, s * 0.50), s * 0.065, s * 0.065)
+        # Antenna
+        p.setPen(QPen(QColor("#FFFFFF"), max(1.4, s * 0.06), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(s * 0.50, s * 0.38), QPointF(s * 0.56, s * 0.24))
+        p.drawLine(QPointF(s * 0.56, s * 0.24), QPointF(s * 0.67, s * 0.27))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(s * 0.69, s * 0.27), s * 0.055, s * 0.055)
+        # Eyes
+        p.setBrush(QColor("#FF4500"))
+        p.drawEllipse(QPointF(s * 0.40, s * 0.55), s * 0.045, s * 0.045)
+        p.drawEllipse(QPointF(s * 0.60, s * 0.55), s * 0.045, s * 0.045)
+
+    p.end()
+    return pm
+
+
+def get_platform_icon(platform: PlatformId, size: int = 32, dark_surface: bool = False) -> QIcon:
+    return QIcon(get_platform_pixmap(platform, size, dark_surface))
+
+
+@lru_cache(maxsize=128)
+def get_ui_icon(name: str, color_hex: str, size: int = 16) -> QIcon:
+    """Draw a clean, thin-stroke monochrome UI icon."""
+    pm, p, s = _new_pixmap(size)
+    pen = QPen(QColor(color_hex), max(1.4, s * 0.10), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if name == "back":
+        p.drawLine(QPointF(s * 0.68, s * 0.22), QPointF(s * 0.34, s * 0.50))
+        p.drawLine(QPointF(s * 0.34, s * 0.50), QPointF(s * 0.68, s * 0.78))
+    elif name == "settings":
+        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.16, s * 0.16)
+        import math
+
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            p.drawLine(
+                QPointF(s * 0.5 + math.cos(rad) * s * 0.25, s * 0.5 + math.sin(rad) * s * 0.25),
+                QPointF(s * 0.5 + math.cos(rad) * s * 0.36, s * 0.5 + math.sin(rad) * s * 0.36),
+            )
+    elif name == "history":
+        p.drawArc(QRectF(s * 0.18, s * 0.18, s * 0.64, s * 0.64), 45 * 16, 270 * 16)
+        p.drawLine(QPointF(s * 0.50, s * 0.32), QPointF(s * 0.50, s * 0.52))
+        p.drawLine(QPointF(s * 0.50, s * 0.52), QPointF(s * 0.64, s * 0.58))
     elif name == "paste":
-        d.rounded_rectangle([3.5 * s, 3.5 * s, 12.5 * s, 14.5 * s], radius=int(1.8 * s), outline=color, width=w)
-        d.rounded_rectangle([5.8 * s, 1.5 * s, 10.2 * s, 4.2 * s], radius=int(1 * s), fill=color)
-        d.line([5.8 * s, 7.5 * s, 10.2 * s, 7.5 * s], fill=color, width=w)
-        d.line([5.8 * s, 10.5 * s, 9.2 * s, 10.5 * s], fill=color, width=w)
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.22, s * 0.52, s * 0.64), 2, 2)
+        p.drawLine(QPointF(s * 0.38, s * 0.16), QPointF(s * 0.62, s * 0.16))
+        p.drawLine(QPointF(s * 0.36, s * 0.45), QPointF(s * 0.64, s * 0.45))
+        p.drawLine(QPointF(s * 0.36, s * 0.62), QPointF(s * 0.58, s * 0.62))
     elif name == "analyze":
-        r_cx, r_cy, rad = 6.8 * s, 6.8 * s, 4.3 * s
-        d.ellipse([r_cx - rad, r_cy - rad, r_cx + rad, r_cy + rad], outline=color, width=w)
-        d.line([10.0 * s, 10.0 * s, 14.0 * s, 14.0 * s], fill=color, width=int(w * 1.15))
+        p.drawEllipse(QPointF(s * 0.43, s * 0.43), s * 0.24, s * 0.24)
+        p.drawLine(QPointF(s * 0.61, s * 0.61), QPointF(s * 0.82, s * 0.82))
     elif name == "download":
-        d.line([8.0 * s, 2.5 * s, 8.0 * s, 10.5 * s], fill=color, width=w)
-        d.line([4.8 * s, 7.6 * s, 8.0 * s, 11.0 * s, 11.2 * s, 7.6 * s], fill=color, width=w, joint="curve")
-        d.line([3.0 * s, 13.5 * s, 13.0 * s, 13.5 * s], fill=color, width=w)
+        p.drawLine(QPointF(s * 0.50, s * 0.18), QPointF(s * 0.50, s * 0.66))
+        p.drawLine(QPointF(s * 0.30, s * 0.48), QPointF(s * 0.50, s * 0.68))
+        p.drawLine(QPointF(s * 0.70, s * 0.48), QPointF(s * 0.50, s * 0.68))
+        p.drawLine(QPointF(s * 0.20, s * 0.82), QPointF(s * 0.80, s * 0.82))
     elif name == "cancel":
-        d.line([4.0 * s, 4.0 * s, 12.0 * s, 12.0 * s], fill=color, width=w)
-        d.line([12.0 * s, 4.0 * s, 4.0 * s, 12.0 * s], fill=color, width=w)
+        p.drawLine(QPointF(s * 0.26, s * 0.26), QPointF(s * 0.74, s * 0.74))
+        p.drawLine(QPointF(s * 0.74, s * 0.26), QPointF(s * 0.26, s * 0.74))
     elif name == "folder":
-        d.polygon(
-            [
-                (2.0 * s, 3.5 * s),
-                (6.2 * s, 3.5 * s),
-                (7.6 * s, 5.0 * s),
-                (14.0 * s, 5.0 * s),
-                (14.0 * s, 13.0 * s),
-                (2.0 * s, 13.0 * s),
-            ],
-            outline=color,
-            width=w,
-        )
+        poly = QPainterPath()
+        poly.moveTo(s * 0.14, s * 0.25)
+        poly.lineTo(s * 0.42, s * 0.25)
+        poly.lineTo(s * 0.50, s * 0.34)
+        poly.lineTo(s * 0.86, s * 0.34)
+        poly.lineTo(s * 0.86, s * 0.78)
+        poly.lineTo(s * 0.14, s * 0.78)
+        poly.closeSubpath()
+        p.drawPath(poly)
     elif name == "open_file":
-        d.rounded_rectangle([2.5 * s, 2.5 * s, 13.5 * s, 13.5 * s], radius=int(2.2 * s), outline=color, width=w)
-        d.polygon([(6.5 * s, 5.2 * s), (6.5 * s, 10.8 * s), (11.0 * s, 8.0 * s)], fill=color)
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.16, s * 0.68, s * 0.68), 3, 3)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        tri = QPainterPath()
+        tri.moveTo(s * 0.42, s * 0.33)
+        tri.lineTo(s * 0.42, s * 0.67)
+        tri.lineTo(s * 0.68, s * 0.50)
+        tri.closeSubpath()
+        p.drawPath(tri)
+    elif name == "trash":
+        p.drawLine(QPointF(s * 0.22, s * 0.28), QPointF(s * 0.78, s * 0.28))
+        p.drawLine(QPointF(s * 0.38, s * 0.18), QPointF(s * 0.62, s * 0.18))
+        p.drawRoundedRect(QRectF(s * 0.28, s * 0.28, s * 0.44, s * 0.54), 2, 2)
     elif name == "check":
-        d.line([3.2 * s, 8.5 * s, 6.6 * s, 11.8 * s, 13.0 * s, 4.5 * s], fill=color, width=int(w * 1.1), joint="curve")
-    elif name == "alert":
-        d.ellipse([2.0 * s, 2.0 * s, 14.0 * s, 14.0 * s], outline=color, width=w)
-        d.line([8.0 * s, 4.8 * s, 8.0 * s, 9.0 * s], fill=color, width=w)
-        d.ellipse([7.2 * s, 10.8 * s, 8.8 * s, 12.4 * s], fill=color)
+        p.drawLine(QPointF(s * 0.22, s * 0.54), QPointF(s * 0.42, s * 0.74))
+        p.drawLine(QPointF(s * 0.42, s * 0.74), QPointF(s * 0.80, s * 0.30))
+    elif name == "refresh":
+        p.drawArc(QRectF(s * 0.20, s * 0.20, s * 0.60, s * 0.60), 30 * 16, 280 * 16)
+        p.drawLine(QPointF(s * 0.74, s * 0.20), QPointF(s * 0.76, s * 0.38))
+        p.drawLine(QPointF(s * 0.76, s * 0.38), QPointF(s * 0.58, s * 0.38))
     elif name == "chevron_down":
-        d.line([3.5 * s, 6.0 * s, 8.0 * s, 10.5 * s, 12.5 * s, 6.0 * s], fill=color, width=w, joint="curve")
+        p.drawLine(QPointF(s * 0.26, s * 0.38), QPointF(s * 0.50, s * 0.62))
+        p.drawLine(QPointF(s * 0.50, s * 0.62), QPointF(s * 0.74, s * 0.38))
     elif name == "chevron_up":
-        d.line([3.5 * s, 10.5 * s, 8.0 * s, 6.0 * s, 12.5 * s, 10.5 * s], fill=color, width=w, joint="curve")
-    elif name == "video":
-        d.rounded_rectangle([1.8 * s, 4.0 * s, 10.8 * s, 12.0 * s], radius=int(1.8 * s), outline=color, width=w)
-        d.polygon([(11.2 * s, 6.2 * s), (14.2 * s, 4.5 * s), (14.2 * s, 11.5 * s), (11.2 * s, 9.8 * s)], fill=color)
-    elif name == "audio":
-        d.line([6.5 * s, 3.2 * s, 6.5 * s, 11.2 * s], fill=color, width=w)
-        d.line([12.0 * s, 2.4 * s, 12.0 * s, 10.2 * s], fill=color, width=w)
-        d.line([6.5 * s, 3.2 * s, 12.0 * s, 2.4 * s], fill=color, width=int(w * 1.2))
-        d.ellipse([3.4 * s, 9.6 * s, 7.2 * s, 13.0 * s], fill=color)
-        d.ellipse([8.9 * s, 8.6 * s, 12.7 * s, 12.0 * s], fill=color)
-    else:
-        # Fallback circle dot
-        cx = p / 2
-        rad = p * 0.25
-        d.ellipse([cx - rad, cx - rad, cx + rad, cx + rad], fill=color)
+        p.drawLine(QPointF(s * 0.26, s * 0.62), QPointF(s * 0.50, s * 0.38))
+        p.drawLine(QPointF(s * 0.50, s * 0.38), QPointF(s * 0.74, s * 0.62))
 
-    return _finalize(img, size)
-
-
-def make_rounded_thumbnail(image_bytes: bytes, target_size: tuple[int, int] = (256, 144), radius: int = 10) -> ctk.CTkImage:
-    """Decode image bytes, aspect-crop to 16:9, apply rounded corners, and return CTkImage."""
-    import io
-
-    from PIL import ImageOps
-
-    with Image.open(io.BytesIO(image_bytes)) as src:
-        rgb = src.convert("RGBA")
-        fitted = ImageOps.fit(rgb, target_size, method=Image.Resampling.LANCZOS)
-
-    # Anti-aliased rounded mask via 4x supersampling
-    scale = 4
-    mw, mh = target_size[0] * scale, target_size[1] * scale
-    mask = Image.new("L", (mw, mh), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.rounded_rectangle([0, 0, mw - 1, mh - 1], radius=radius * scale, fill=255)
-    mask_down = mask.resize(target_size, Image.Resampling.LANCZOS)
-
-    fitted.putalpha(mask_down)
-    return ctk.CTkImage(light_image=fitted, dark_image=fitted, size=target_size)
-
-
-def make_placeholder_thumbnail(target_size: tuple[int, int] = (256, 144), radius: int = 10) -> ctk.CTkImage:
-    """Create a sleek dark placeholder thumbnail."""
-    w, h = target_size
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill="#1B1E2A", outline="#2A2F42", width=1)
-    cx, cy = w // 2, h // 2
-    r = 18
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill="#262A3C")
-    tri = [
-        (cx - 4, cy - 7),
-        (cx - 4, cy + 7),
-        (cx + 8, cy),
-    ]
-    draw.polygon(tri, fill="#7E85A1")
-    return ctk.CTkImage(light_image=img, dark_image=img, size=target_size)
-
-
-def _unused_math_keep() -> float:
-    return math.pi
+    p.end()
+    return QIcon(pm)

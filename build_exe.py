@@ -1,6 +1,6 @@
 """Build a self-contained standalone executable ('dist/Youtube Whisperer.exe').
 
-Bundles Python, CustomTkinter, Pillow, yt-dlp, SSL certificates, app icon,
+Bundles Python, PySide6-Essentials, Pillow, yt-dlp, app icon,
 and FFmpeg/FFprobe binaries into a single portable Windows executable.
 """
 
@@ -22,27 +22,24 @@ EXE_NAME = "Youtube Whisperer"
 
 
 def generate_app_icon(icon_path: Path = ICON_PATH) -> Path:
-    """Create a crisp multi-resolution Windows .ico file for YouTube Whisperer."""
+    """Create a crisp multi-resolution Windows .ico file."""
     icon_path.parent.mkdir(parents=True, exist_ok=True)
     size = 512
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Rounded indigo card background
     margin = 24
     draw.rounded_rectangle(
         [margin, margin, size - margin, size - margin],
         radius=110,
-        fill="#6366F1",
+        fill="#C96442",
     )
-    # Subtle highlight border
     draw.rounded_rectangle(
         [margin, margin, size - margin, size - margin],
         radius=110,
-        outline="#818CF8",
+        outline="#D97D5E",
         width=8,
     )
-    # Crisp white play triangle
     tri = [
         (size * 0.39, size * 0.29),
         (size * 0.39, size * 0.71),
@@ -81,12 +78,8 @@ def build() -> int:
         f"{icon}{sep}assets",
         "--add-binary",
         f"{deps.ffmpeg_path}{sep}.",
-        "--collect-all",
-        "customtkinter",
         "--collect-submodules",
         "yt_dlp",
-        "--collect-data",
-        "certifi",
     ]
 
     if deps.ffprobe_path:

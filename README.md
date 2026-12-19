@@ -1,36 +1,38 @@
-# YouTube Whisperer
+# Whisperer — Multi-Platform Media Downloader
 
-A modern, lightweight desktop YouTube video and audio downloader with a clean dark-theme interface, powered by **yt-dlp** and **FFmpeg**.
+A lightweight, minimalist desktop media downloader for **YouTube**, **TikTok**, **Instagram**, **X (Twitter)**, **Facebook**, and **Reddit**, built with **PySide6**, **yt-dlp**, **FFmpeg**, and **SQLite**.
 
-Designed around a fast, distraction-free workflow:
-
-**Paste URL → Analyze → Choose Quality → Download**
+**Simple interface. Powerful functionality. Does exactly what it needs to do.**
 
 ---
 
-## Features
+## Supported Platforms
 
-- **Minimal Dark UI**: Clean, modern typography, high-DPI anti-aliased icons, rounded cards, and smooth progress animations without clutter or unnecessary menus.
-- **Fast Video Analysis** (without downloading the video):
-  - High-resolution video thumbnail preview
-  - Title, channel name, duration, and formatted upload date
-  - Expandable video description
-  - Available resolutions (`144p` through `4K`/`8K`), containers (`MP4`, `WebM`), and video codecs (`H.264`, `VP9`, `AV1`, `H.265`)
-  - HDR detection (`HDR10`, `HLG`, `Dolby Vision`, or `SDR`)
-  - Audio stream bitrates and codecs (`AAC`, `Opus`)
-  - Estimated file sizes before downloading (including combined video + audio stream estimates)
-  - In-memory metadata caching to avoid redundant API calls
-- **Smart Download Options**:
-  - Prioritizes **MP4 with compatible H.264 + AAC codecs** when available
-  - Video download in your chosen format, resolution, and codec
-  - Audio-only download in **M4A** (native AAC when available) or **MP3** (`128`, `192`, `320 kbps` via FFmpeg)
-  - Custom destination folder picker (remembered across launches)
-  - Instant cancellation with automatic cleanup of `.part` temporary files
-- **Real-Time Download Telemetry**:
-  - Live progress bar and percentage
-  - Current download speed, downloaded/total size, and remaining time (ETA)
-  - One-click **Open File** and **Open Folder** buttons upon completion
-  - Non-blocking background threads keep the UI responsive at all times
+| Platform | Supported Media & Options |
+| :--- | :--- |
+| **YouTube** | Video resolutions (`144p`–`4K`/`8K`), MP4 & WebM, codec selection (`H.264`, `VP9`, `AV1`), HDR detection, audio-only (`M4A`, `MP3`) |
+| **TikTok** | Clean watermark-free streams when legitimately provided by the source, watermarked fallback when applicable, audio/sound download, creator metadata |
+| **Instagram** | Reels, videos, images, and multi-item carousels with per-item selection |
+| **X (Twitter)** | Videos (all available resolutions) and animated GIFs (MP4 or FFmpeg-converted `.gif`), author metadata |
+| **Facebook** | Public videos and Reels, available quality options, audio extraction |
+| **Reddit** | `v.redd.it` videos (with automatic FFmpeg audio+video merging), images, GIFs, galleries, subreddit & author metadata |
+
+> **Permissions & Content Policy:** Only publicly accessible media and content you have permission or a license to download are supported. The app never bypasses login walls, private accounts, or DRM.
+
+---
+
+## Interface & Themes
+
+- **Home Screen**: Clean 6-platform selector with official vector icons and quick access to **History** and **Settings**.
+- **Dedicated Platform Screens**: Tailored URL validation, Paste & Analyze, adaptive metadata display, expandable descriptions, and format/quality selection.
+- **5 Complete Themes** (instant switching, persisted in SQLite):
+  - **Claude-inspired** — Warm off-white background with muted terracotta accents
+  - **Classy** — Warm grays and understated bronze
+  - **Minimal** — Crisp white canvas with thin hairline borders
+  - **Dark** — Deep charcoal with subtle contrast
+  - **Midnight** — Near-black navy with cool accents
+- **Settings**: Theme picker with live color swatches, default download folder, default video quality & file format, auto-open folder toggle, FFmpeg status, and `yt-dlp` update checker.
+- **Download History**: Lightweight SQLite-backed history showing thumbnails, filenames, platform badges, sizes, and formats, with **Open**, **Folder**, and **Remove** actions (removing entries never deletes files on disk).
 
 ---
 
@@ -38,34 +40,47 @@ Designed around a fast, distraction-free workflow:
 
 ```text
 youtube-whisperer/
-├── app.py                      # Application entry point
-├── requirements.txt            # Runtime dependencies
-├── requirements-dev.txt        # Testing & PyInstaller packaging dependencies
-├── README.md                   # Documentation & build instructions
+├── app.py                              # Application entry point
+├── build_exe.py                        # Standalone PyInstaller executable builder
+├── requirements.txt                    # Runtime dependencies (yt-dlp, PySide6-Essentials, pillow)
+├── requirements-dev.txt                # Testing & packaging dependencies (pytest, pyinstaller)
+├── README.md                           # Setup, FFmpeg, and packaging documentation
 ├── src/
-│   ├── config.py               # App constants & persistent user settings
-│   ├── logging_setup.py        # Rotating file + console logging
+│   ├── config.py                       # App constants & standard paths
+│   ├── logging_setup.py                # Rotating file + console logging
 │   ├── core/
-│   │   ├── analyzer.py         # Fast yt-dlp metadata & format parser
-│   │   ├── cache.py            # Thread-safe LRU + TTL metadata cache
-│   │   ├── dependencies.py     # Runtime yt-dlp & FFmpeg/FFprobe checks
-│   │   ├── downloader.py       # yt-dlp + FFmpeg download & cancel engine
-│   │   ├── models.py           # Typed dataclasses & human-readable formatters
-│   │   └── url_validator.py    # YouTube URL validation & canonicalization
+│   │   ├── adapters/                   # Platform-specific extraction adapters
+│   │   │   ├── base.py                 # Shared stream normalization & yt-dlp helpers
+│   │   │   ├── youtube.py
+│   │   │   ├── tiktok.py
+│   │   │   ├── instagram.py
+│   │   │   ├── twitter.py
+│   │   │   ├── facebook.py
+│   │   │   └── reddit.py
+│   │   ├── analyzer.py                 # Platform router + metadata cache integration
+│   │   ├── cache.py                    # Thread-safe LRU + TTL metadata cache
+│   │   ├── database.py                 # SQLite preferences & download history
+│   │   ├── dependencies.py             # FFmpeg/FFprobe & yt-dlp checks + update checker
+│   │   ├── downloader.py               # Unified yt-dlp, FFmpeg, image, & carousel downloader
+│   │   ├── models.py                   # Typed domain models & formatters
+│   │   └── platform_detector.py        # Per-platform URL validation & canonicalization
 │   └── ui/
-│       ├── icons.py            # Anti-aliased Pillow vector-style icons & thumbnails
-│       ├── main_window.py      # Main desktop GUI window
-│       ├── theme.py            # Dark palette, fonts, and spacing tokens
-│       └── widgets.py          # Notification banner & expandable description
-└── tests/                      # Unit and end-to-end verification tests
+│       ├── file_actions.py             # Cross-platform Open File / Open Folder helpers
+│       ├── icons.py                    # Anti-aliased QPainter icons for all 6 platforms & UI
+│       ├── main_window.py              # Stacked main window & theme coordinator
+│       ├── themes.py                   # 5 theme palettes & QSS generator
+│       ├── workers.py                  # QThread async workers & thumbnail byte cache
+│       ├── pages/                      # Home, Platform, Settings, and History screens
+│       └── widgets/                    # Banner, expandable description, carousel selector
+└── tests/                              # Unit, adapter, database, and PySide6 UI tests
 ```
 
 ---
 
-## Prerequisites
+## Prerequisites & FFmpeg Setup
 
 1. **Python 3.10+** (tested on Python 3.12)
-2. **FFmpeg** (required for merging HD video/audio streams and converting audio to MP3/M4A):
+2. **FFmpeg** (required for merging adaptive video/audio streams and converting audio/GIFs; bundled automatically in `Youtube Whisperer.exe`):
    - **Windows (WinGet)**:
      ```powershell
      winget install Gyan.FFmpeg
@@ -79,11 +94,9 @@ youtube-whisperer/
      sudo apt update && sudo apt install ffmpeg
      ```
 
-The app checks for `yt-dlp` and `ffmpeg` at startup and displays a status badge in the top-right corner.
-
 ---
 
-## Installation & Running
+## Installation & Running from Source
 
 1. Create and activate a virtual environment:
    ```powershell
@@ -104,42 +117,26 @@ The app checks for `yt-dlp` and `ffmpeg` at startup and displays a status badge 
 
 ---
 
-## Usage
+## Building a Standalone Executable
 
-1. Copy a YouTube video URL (`youtube.com/watch?v=...`, `youtu.be/...`, `youtube.com/shorts/...`, etc.).
-2. Click **Paste** (or paste directly into the input field) and click **Analyze** (or press `Enter`).
-3. Review the video details, available resolutions, codecs, HDR badge, and expandable description.
-4. Choose **Video** or **Audio Only**, select your desired **Format**, **Resolution / Bitrate**, and **Codec**, and optionally pick a download folder with **Browse**.
-5. Click **Download**. Watch real-time progress, speed, size, and ETA, or click **Cancel** at any time.
-6. When complete, click **Open File** or **Open Folder**.
+To compile a single portable Windows executable (`dist/Youtube Whisperer.exe`) that bundles Python, PySide6, `yt-dlp`, the app icon, and `ffmpeg.exe` / `ffprobe.exe`:
 
----
-
-## Building a Standalone Executable (PyInstaller)
-
-You can build a single self-contained executable (including Python, CustomTkinter, Pillow, `yt-dlp`, the app icon, and FFmpeg/FFprobe) using the included [build_exe.py](build_exe.py) script:
-
-1. Install development/build dependencies:
+1. Install build dependencies:
    ```powershell
    pip install -r requirements-dev.txt
    ```
 
-2. Run the build script:
+2. Run the builder:
    ```powershell
    python build_exe.py
    ```
 
-3. The self-contained executable is generated at `dist/Youtube Whisperer.exe` (or `dist/Youtube Whisperer` on macOS/Linux) — copy or move it straight to your Desktop and double-click to run with no separate Python or FFmpeg setup required.
+3. Copy `dist/Youtube Whisperer.exe` to your Desktop and double-click to run.
 
 ---
 
-## Troubleshooting & Logs
+## Running Tests
 
-- Rotating application logs are written to:
-  - **Windows**: `%LOCALAPPDATA%\YouTubeWhisperer\logs\youtube_whisperer.log`
-  - **macOS / Linux**: `~/.local/share/YouTubeWhisperer/logs/youtube_whisperer.log`
-- If YouTube changes extraction behavior, update `yt-dlp`:
-  ```powershell
-  pip install --upgrade yt-dlp
-  ```
-- Respect copyright laws, creator rights, and YouTube's Terms of Service when downloading media. Only download videos you have permission or a license to download.
+```powershell
+pytest -v
+```

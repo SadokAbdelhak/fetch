@@ -1,11 +1,14 @@
-"""yt-dlp + FFmpeg download engine with real-time progress and cancellation."""
+"""Unified download engine for video, audio, image, GIF, and carousel media."""
 
 from __future__ import annotations
 
 import logging
 import re
+import ssl
+import subprocess
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,7 +16,14 @@ import yt_dlp
 
 from src.config import SOCKET_TIMEOUT_SECONDS
 from src.core.dependencies import check_dependencies
-from src.core.models import DownloadProgress, DownloadRequest, DownloadResult
+from src.core.models import (
+    CarouselItem,
+    DownloadProgress,
+    DownloadRequest,
+    DownloadResult,
+    ImageOption,
+    MediaType,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,53 +31,107 @@ ProgressCallback = Callable[[DownloadProgress], None]
 
 
 class DownloadCancelledError(Exception):
-    """Internal exception raised from yt-dlp hooks to abort an active download."""
+    """Internal exception raised to abort an active download."""
 
 
-class DownloadError(RuntimeError):
-    """User-facing download failure."""
-
-
-def sanitize_filename(name: str, max_len: int = 140) -> str:
-    """Make a title safe for Windows, macOS, and Linux file systems."""
+def sanitize_filename(name: str, max_len: int = 120) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
     cleaned = re.sub(r"\s+", " ", cleaned)
     if not cleaned:
-        cleaned = "youtube_media"
+        cleaned = "downloaded_media"
     return cleaned[:max_len].rstrip(" .")
 
 
 def build_unique_base_path(output_dir: Path, title: str, target_ext: str) -> Path:
-    """Return a non-colliding base path (without extension) in output_dir."""
     safe_title = sanitize_filename(title)
     candidate = output_dir / safe_title
     if not candidate.with_suffix(f".{target_ext}").exists():
         return candidate
 
-    index = 1
+    idx = 1
     while True:
-        numbered = output_dir / f"{safe_title} ({index})"
+        numbered = output_dir / f"{safe_title} ({idx})"
         if not numbered.with_suffix(f".{target_ext}").exists():
             return numbered
-        index += 1
-
-
-def _cleanup_partial_files(output_dir: Path, base_stem: str) -> None:
-    """Best-effort cleanup of leftover .part or .ytdl files after cancellation."""
-    try:
-        for path in output_dir.glob(f"{glob_escape(base_stem)}*"):
-            if path.suffix in (".part", ".ytdl") or ".part-" in path.name or path.name.endswith(".temp.mp4") or path.name.endswith(".temp.webm"):
-                path.unlink(missing_ok=True)
-    except OSError as exc:
-        logger.debug("Partial cleanup skipped: %s", exc)
+        idx += 1
 
 
 def glob_escape(text: str) -> str:
     return text.replace("[", "[[]").replace("]", "[]]").replace("*", "[*]").replace("?", "[?]")
 
 
-class VideoDownloader:
-    """Executes video and audio downloads using yt-dlp and FFmpeg."""
+def _cleanup_partial_files(output_dir: Path, base_stem: str) -> None:
+    try:
+        for path in output_dir.glob(f"{glob_escape(base_stem)}*"):
+            if (
+                path.suffix in (".part", ".ytdl")
+                or ".part-" in path.name
+                or path.name.endswith(".temp.mp4")
+                or path.name.endswith(".temp.webm")
+            ):
+                path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Cleanup skipped: %s", exc)
+
+
+def _download_direct_file(
+    url: str,
+    dest_path: Path,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+    *,
+    percent_offset: float = 0.0,
+    percent_span: float = 100.0,
+    status_prefix: str = "Downloading image...",
+) -> None:
+    """Stream an image or direct asset via HTTPS with real-time progress and cancellation."""
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    with urllib.request.urlopen(req, timeout=SOCKET_TIMEOUT_SECONDS, context=ctx) as resp:
+        total_header = resp.headers.get("Content-Length")
+        total_bytes = int(total_header) if total_header and total_header.isdigit() else None
+        downloaded = 0
+        start_time = time.monotonic()
+        last_emit = 0.0
+
+        with dest_path.open("wb") as fh:
+            while True:
+                if cancel_event.is_set():
+                    raise DownloadCancelledError("Download cancelled by user.")
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                if now - last_emit >= 0.06 or (total_bytes and downloaded >= total_bytes):
+                    last_emit = now
+                    elapsed = max(0.01, now - start_time)
+                    speed = downloaded / elapsed
+                    pct = (
+                        percent_offset + (downloaded / total_bytes) * percent_span
+                        if total_bytes and total_bytes > 0
+                        else percent_offset + percent_span * 0.5
+                    )
+                    eta = int((total_bytes - downloaded) / speed) if total_bytes and speed > 0 else None
+                    on_progress(
+                        DownloadProgress(
+                            stage="downloading",
+                            percent=min(100.0, pct),
+                            downloaded_bytes=downloaded,
+                            total_bytes=total_bytes,
+                            speed_bytes_per_sec=speed,
+                            eta_seconds=eta,
+                            status_text=status_prefix,
+                        )
+                    )
+
+
+class MediaDownloader:
+    """Executes video, audio, image, GIF, and carousel downloads."""
 
     def download(
         self,
@@ -86,50 +150,157 @@ class VideoDownloader:
 
         deps = check_dependencies()
         if not deps.yt_dlp_available:
-            return DownloadResult(
-                success=False,
-                error_message="yt-dlp is missing. Please reinstall dependencies.",
-            )
+            return DownloadResult(success=False, error_message="yt-dlp is not available.")
 
-        if request.mode == "video":
-            if request.video_option is None:
-                return DownloadResult(success=False, error_message="Please select a video quality first.")
-            target_ext = request.video_option.container
-            needs_ffmpeg = request.video_option.needs_ffmpeg_merge
-        else:
-            if request.audio_option is None:
-                return DownloadResult(success=False, error_message="Please select an audio format first.")
-            target_ext = request.audio_option.target_container
-            needs_ffmpeg = request.audio_option.requires_transcode
+        if request.mode == "image":
+            return self._download_single_image(request, on_progress, cancel_event)
 
-        if needs_ffmpeg and not deps.ffmpeg_available:
-            return DownloadResult(
-                success=False,
-                error_message=(
-                    "FFmpeg is required for this format/quality (merging HD streams or converting audio). "
-                    "Please install FFmpeg and make sure it is on your system PATH."
-                ),
-            )
+        if request.mode == "carousel":
+            return self._download_carousel(request, deps.ffmpeg_path, on_progress, cancel_event)
 
-        base_path = build_unique_base_path(output_dir, request.metadata.title, target_ext)
-        outtmpl = f"{base_path}.%(ext)s"
+        return self._download_yt_dlp_media(request, deps.ffmpeg_path, deps.ffmpeg_available, on_progress, cancel_event)
 
+    def _download_single_image(
+        self,
+        request: DownloadRequest,
+        on_progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> DownloadResult:
+        img_opt: ImageOption | None = request.image_option or (
+            request.analysis.image_options[0] if request.analysis.image_options else None
+        )
+        if img_opt is None:
+            return DownloadResult(success=False, error_message="No image option available to download.")
+
+        base_path = build_unique_base_path(request.output_dir, request.analysis.title, img_opt.ext)
+        dest_path = base_path.with_suffix(f".{img_opt.ext}")
+
+        on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text="Starting image download..."))
+        try:
+            _download_direct_file(img_opt.url, dest_path, on_progress, cancel_event)
+        except DownloadCancelledError:
+            dest_path.unlink(missing_ok=True)
+            on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
+            return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+        except Exception as exc:  # noqa: BLE001
+            dest_path.unlink(missing_ok=True)
+            msg = f"Failed to download image: {exc}"
+            on_progress(DownloadProgress(stage="error", percent=0.0, status_text=msg))
+            return DownloadResult(success=False, output_dir=request.output_dir, error_message=msg)
+
+        size_bytes = dest_path.stat().st_size if dest_path.exists() else None
+        on_progress(DownloadProgress(stage="finished", percent=100.0, status_text="Download complete!"))
+        return DownloadResult(
+            success=True,
+            output_file=dest_path,
+            output_files=[dest_path],
+            output_dir=request.output_dir,
+            format_label=img_opt.ext.upper(),
+            file_size_bytes=size_bytes,
+        )
+
+    def _download_carousel(
+        self,
+        request: DownloadRequest,
+        ffmpeg_path: str | None,
+        on_progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> DownloadResult:
+        selected: list[CarouselItem] = [
+            it for it in (request.carousel_items or request.analysis.carousel_items) if it.selected
+        ]
+        if not selected:
+            return DownloadResult(success=False, error_message="Select at least one carousel item to download.")
+
+        total_items = len(selected)
+        saved_files: list[Path] = []
+        on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text=f"Preparing {total_items} items..."))
+
+        for idx, item in enumerate(selected):
+            if cancel_event.is_set():
+                on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
+                return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+
+            span = 100.0 / total_items
+            offset = idx * span
+            item_title = f"{sanitize_filename(request.analysis.title, 80)} - {item.index:02d}"
+
+            try:
+                if item.media_type in (MediaType.IMAGE, MediaType.GIF) and item.image_options:
+                    img = item.image_options[0]
+                    dest = build_unique_base_path(request.output_dir, item_title, img.ext).with_suffix(f".{img.ext}")
+                    _download_direct_file(
+                        img.url,
+                        dest,
+                        on_progress,
+                        cancel_event,
+                        percent_offset=offset,
+                        percent_span=span,
+                        status_prefix=f"Downloading item {idx + 1} of {total_items}...",
+                    )
+                    saved_files.append(dest)
+                elif item.video_options:
+                    vopt = item.video_options[0]
+                    base = build_unique_base_path(request.output_dir, item_title, vopt.container)
+                    out_file = self._run_yt_dlp_single(
+                        url=item.source_url,
+                        outtmpl=f"{base}.%(ext)s",
+                        format_selector=vopt.selector_string,
+                        merge_container=vopt.container if vopt.needs_ffmpeg_merge else None,
+                        ffmpeg_path=ffmpeg_path,
+                        on_progress=lambda p, off=offset, sp=span, cur=idx + 1, tot=total_items: on_progress(
+                            DownloadProgress(
+                                stage=p.stage,
+                                percent=min(100.0, off + (p.percent / 100.0) * sp),
+                                downloaded_bytes=p.downloaded_bytes,
+                                total_bytes=p.total_bytes,
+                                speed_bytes_per_sec=p.speed_bytes_per_sec,
+                                eta_seconds=p.eta_seconds,
+                                status_text=f"Item {cur}/{tot}: {p.status_text}",
+                            )
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                    if out_file:
+                        saved_files.append(out_file)
+            except DownloadCancelledError:
+                on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
+                return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+            except Exception as exc:  # noqa: BLE001
+                msg = f"Failed downloading item {idx + 1}: {exc}"
+                on_progress(DownloadProgress(stage="error", percent=0.0, status_text=msg))
+                return DownloadResult(success=False, output_dir=request.output_dir, error_message=msg)
+
+        total_size = sum(p.stat().st_size for p in saved_files if p.exists())
+        on_progress(DownloadProgress(stage="finished", percent=100.0, status_text=f"Downloaded {len(saved_files)} items!"))
+        return DownloadResult(
+            success=True,
+            output_file=saved_files[0] if saved_files else None,
+            output_files=saved_files,
+            output_dir=request.output_dir,
+            format_label=f"Carousel ({len(saved_files)} files)",
+            file_size_bytes=total_size,
+        )
+
+    def _run_yt_dlp_single(
+        self,
+        *,
+        url: str,
+        outtmpl: str,
+        format_selector: str,
+        merge_container: str | None,
+        ffmpeg_path: str | None,
+        on_progress: ProgressCallback,
+        cancel_event: threading.Event,
+        postprocessors: list[dict[str, Any]] | None = None,
+        postprocessor_args: dict[str, list[str]] | None = None,
+        needs_ffmpeg: bool = False,
+        has_two_streams: bool = False,
+        mode: str = "video",
+    ) -> Path | None:
         final_filepath: Path | None = None
         last_emit_time = 0.0
         stream_index = 0
-        has_two_streams = bool(
-            request.mode == "video"
-            and request.video_option is not None
-            and request.video_option.needs_ffmpeg_merge
-        )
-
-        on_progress(
-            DownloadProgress(
-                stage="preparing",
-                percent=0.0,
-                status_text="Starting download...",
-            )
-        )
 
         def progress_hook(d: dict[str, Any]) -> None:
             nonlocal last_emit_time, stream_index, final_filepath
@@ -148,7 +319,6 @@ class VideoDownloader:
                 speed = d.get("speed")
                 eta = d.get("eta")
 
-                # Throttle UI notifications slightly (~12Hz) to stay smooth and lightweight
                 if now - last_emit_time < 0.08 and downloaded != total:
                     return
                 last_emit_time = now
@@ -162,16 +332,16 @@ class VideoDownloader:
                 acodec = info_dict.get("acodec")
                 if has_two_streams:
                     if vcodec and vcodec != "none" and (not acodec or acodec == "none"):
-                        stream_label = "Downloading video stream..."
+                        label = "Downloading video stream..."
                         overall_pct = raw_pct * 0.80
                     elif acodec and acodec != "none" and (not vcodec or vcodec == "none"):
-                        stream_label = "Downloading audio stream..."
+                        label = "Downloading audio stream..."
                         overall_pct = 80.0 + raw_pct * 0.15
                     else:
-                        stream_label = "Downloading..."
+                        label = "Downloading..."
                         overall_pct = raw_pct * 0.95
                 else:
-                    stream_label = "Downloading audio..." if request.mode == "audio" else "Downloading video..."
+                    label = "Downloading audio..." if mode == "audio" else "Downloading video..."
                     overall_pct = raw_pct * (0.92 if needs_ffmpeg else 1.0)
 
                 on_progress(
@@ -182,8 +352,7 @@ class VideoDownloader:
                         total_bytes=int(total) if isinstance(total, (int, float)) else None,
                         speed_bytes_per_sec=float(speed) if isinstance(speed, (int, float)) else None,
                         eta_seconds=int(eta) if isinstance(eta, (int, float)) else None,
-                        status_text=stream_label,
-                        stream_label=stream_label,
+                        status_text=label,
                     )
                 )
             elif status == "finished":
@@ -193,41 +362,26 @@ class VideoDownloader:
                         DownloadProgress(
                             stage="downloading",
                             percent=80.0,
-                            status_text="Video stream downloaded. Fetching audio...",
+                            status_text="Video downloaded. Fetching audio...",
                         )
                     )
                 elif needs_ffmpeg:
-                    stage = "converting" if request.mode == "audio" else "merging"
-                    label = "Converting audio with FFmpeg..." if stage == "converting" else "Merging video & audio with FFmpeg..."
-                    on_progress(
-                        DownloadProgress(
-                            stage=stage,
-                            percent=95.0,
-                            status_text=label,
-                        )
-                    )
+                    stage = "converting" if mode == "audio" else "merging"
+                    txt = "Converting audio with FFmpeg..." if stage == "converting" else "Processing with FFmpeg..."
+                    on_progress(DownloadProgress(stage=stage, percent=95.0, status_text=txt))
 
         def postprocessor_hook(d: dict[str, Any]) -> None:
             nonlocal final_filepath
             if cancel_event.is_set():
                 raise DownloadCancelledError("Download cancelled by user.")
-            status = d.get("status")
             info_dict = d.get("info_dict") or {}
-            pp_filepath = info_dict.get("filepath")
-            if pp_filepath:
-                final_filepath = Path(pp_filepath)
-            if status == "started":
-                stage = "converting" if request.mode == "audio" else "merging"
-                label = "Converting audio with FFmpeg..." if stage == "converting" else "Merging streams with FFmpeg..."
-                on_progress(
-                    DownloadProgress(
-                        stage=stage,
-                        percent=96.0,
-                        status_text=label,
-                    )
-                )
-            elif status == "finished" and pp_filepath:
-                final_filepath = Path(pp_filepath)
+            pp_fp = info_dict.get("filepath")
+            if pp_fp:
+                final_filepath = Path(pp_fp)
+            if d.get("status") == "started":
+                stage = "converting" if mode == "audio" else "merging"
+                txt = "Converting audio with FFmpeg..." if stage == "converting" else "Merging streams with FFmpeg..."
+                on_progress(DownloadProgress(stage=stage, percent=96.0, status_text=txt))
 
         ydl_opts: dict[str, Any] = {
             "quiet": True,
@@ -237,118 +391,163 @@ class VideoDownloader:
             "windowsfilenames": True,
             "overwrites": True,
             "continuedl": False,
+            "format": format_selector,
             "socket_timeout": SOCKET_TIMEOUT_SECONDS,
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
         }
+        if ffmpeg_path:
+            ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
+        if merge_container:
+            ydl_opts["merge_output_format"] = merge_container
+        if postprocessors:
+            ydl_opts["postprocessors"] = postprocessors
+        if postprocessor_args:
+            ydl_opts["postprocessor_args"] = postprocessor_args
 
-        if deps.ffmpeg_path:
-            ydl_opts["ffmpeg_location"] = str(Path(deps.ffmpeg_path).parent)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if isinstance(info, dict):
+                reqs = info.get("requested_downloads")
+                if isinstance(reqs, list) and reqs and reqs[0].get("filepath"):
+                    final_filepath = Path(reqs[0]["filepath"])
+                elif info.get("filepath"):
+                    final_filepath = Path(str(info["filepath"]))
 
+        return final_filepath
+
+    def _download_yt_dlp_media(
+        self,
+        request: DownloadRequest,
+        ffmpeg_path: str | None,
+        ffmpeg_available: bool,
+        on_progress: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> DownloadResult:
         if request.mode == "video":
-            opt = request.video_option
-            assert opt is not None
-            ydl_opts["format"] = opt.selector_string
-            if opt.needs_ffmpeg_merge:
-                ydl_opts["merge_output_format"] = opt.container
-                # If MP4 container receives an Opus audio fallback, tell FFmpeg to transcode audio to AAC cleanly.
-                if opt.container == "mp4" and opt.audio_codec and opt.audio_codec != "AAC":
-                    ydl_opts["postprocessor_args"] = {
-                        "merger": ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
-                    }
+            vopt = request.video_option
+            if vopt is None:
+                return DownloadResult(success=False, error_message="Please select a video quality first.")
+            target_ext = "gif" if vopt.convert_to_gif else vopt.container
+            needs_ffmpeg = vopt.needs_ffmpeg_merge or vopt.convert_to_gif
+            has_two_streams = vopt.needs_ffmpeg_merge
+            format_selector = vopt.selector_string
+            merge_container = vopt.container if vopt.needs_ffmpeg_merge else None
+            postprocessors = None
+            postprocessor_args = (
+                {"merger": ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]}
+                if (vopt.needs_ffmpeg_merge and vopt.container == "mp4" and vopt.audio_codec and vopt.audio_codec != "AAC")
+                else None
+            )
+            format_label = f"{target_ext.upper()} · {vopt.resolution_label}"
         else:
             aopt = request.audio_option
-            assert aopt is not None
-            ydl_opts["format"] = aopt.source_format_id
-            if aopt.requires_transcode:
-                ydl_opts["postprocessors"] = [
+            if aopt is None:
+                return DownloadResult(success=False, error_message="Please select an audio format first.")
+            target_ext = aopt.target_container
+            needs_ffmpeg = aopt.requires_transcode
+            has_two_streams = False
+            format_selector = aopt.source_format_id
+            merge_container = None
+            postprocessors = (
+                [
                     {
                         "key": "FFmpegExtractAudio",
                         "preferredcodec": aopt.target_container,
                         "preferredquality": str(aopt.bitrate_kbps),
                     }
                 ]
-
-        logger.info(
-            "Starting download: id=%s mode=%s format=%s out=%s",
-            request.metadata.video_id,
-            request.mode,
-            ydl_opts.get("format"),
-            outtmpl,
-        )
-
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(request.metadata.canonical_url, download=True)
-                if isinstance(info, dict):
-                    requested = info.get("requested_downloads")
-                    if isinstance(requested, list) and requested:
-                        req_fp = requested[0].get("filepath")
-                        if req_fp:
-                            final_filepath = Path(req_fp)
-                    elif info.get("filepath"):
-                        final_filepath = Path(str(info["filepath"]))
-        except DownloadCancelledError:
-            logger.info("Download cancelled by user for %s", request.metadata.video_id)
-            _cleanup_partial_files(output_dir, base_path.name)
-            on_progress(
-                DownloadProgress(
-                    stage="cancelled",
-                    percent=0.0,
-                    status_text="Download cancelled.",
-                )
+                if aopt.requires_transcode
+                else None
             )
-            return DownloadResult(success=False, cancelled=True, output_dir=output_dir)
-        except Exception as exc:  # noqa: BLE001
-            if cancel_event.is_set():
-                logger.info("Download cancelled during error handling for %s", request.metadata.video_id)
-                _cleanup_partial_files(output_dir, base_path.name)
-                on_progress(
-                    DownloadProgress(
-                        stage="cancelled",
-                        percent=0.0,
-                        status_text="Download cancelled.",
-                    )
-                )
-                return DownloadResult(success=False, cancelled=True, output_dir=output_dir)
+            postprocessor_args = None
+            format_label = f"{target_ext.upper()} · {aopt.bitrate_kbps} kbps"
 
-            logger.exception("Download failed for %s", request.metadata.video_id)
-            error_msg = _friendly_download_error(exc)
-            on_progress(
-                DownloadProgress(
-                    stage="error",
-                    percent=0.0,
-                    status_text=error_msg,
-                )
-            )
+        if needs_ffmpeg and not ffmpeg_available:
             return DownloadResult(
                 success=False,
-                output_dir=output_dir,
-                error_message=error_msg,
+                error_message="FFmpeg is required for this format (merging streams or converting audio/GIF).",
             )
 
-        expected_final = base_path.with_suffix(f".{target_ext}")
-        if expected_final.exists():
-            final_filepath = expected_final
-        elif final_filepath is None or not final_filepath.exists():
-            # Fallback glob check in output_dir for matching stem
-            matches = sorted(output_dir.glob(f"{glob_escape(base_path.name)}.*"))
-            non_part = [m for m in matches if m.suffix not in (".part", ".ytdl")]
-            if non_part:
-                final_filepath = non_part[0]
+        temp_ext = "mp4" if (request.mode == "video" and request.video_option and request.video_option.convert_to_gif) else target_ext
+        base_path = build_unique_base_path(request.output_dir, request.analysis.title, target_ext)
+        outtmpl = f"{base_path}.%(ext)s"
 
-        on_progress(
-            DownloadProgress(
-                stage="finished",
-                percent=100.0,
-                status_text="Download complete!",
+        on_progress(DownloadProgress(stage="preparing", percent=0.0, status_text="Starting download..."))
+
+        try:
+            final_fp = self._run_yt_dlp_single(
+                url=request.analysis.canonical_url,
+                outtmpl=outtmpl,
+                format_selector=format_selector,
+                merge_container=merge_container,
+                ffmpeg_path=ffmpeg_path,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+                postprocessors=postprocessors,
+                postprocessor_args=postprocessor_args,
+                needs_ffmpeg=needs_ffmpeg,
+                has_two_streams=has_two_streams,
+                mode=request.mode,
             )
-        )
-        logger.info("Download succeeded: %s", final_filepath)
+
+            # Convert silent MP4 to animated GIF if requested
+            if request.mode == "video" and request.video_option and request.video_option.convert_to_gif:
+                src_mp4 = final_fp if (final_fp and final_fp.exists()) else base_path.with_suffix(f".{temp_ext}")
+                gif_dest = base_path.with_suffix(".gif")
+                if not ffmpeg_path or not src_mp4.exists():
+                    raise RuntimeError("Missing FFmpeg or source video for GIF conversion.")
+                on_progress(DownloadProgress(stage="converting", percent=95.0, status_text="Converting to GIF with FFmpeg..."))
+                proc = subprocess.run(
+                    [
+                        ffmpeg_path,
+                        "-y",
+                        "-i",
+                        str(src_mp4),
+                        "-vf",
+                        "fps=15,scale=iw:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                        str(gif_dest),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                src_mp4.unlink(missing_ok=True)
+                if proc.returncode != 0 or not gif_dest.exists():
+                    raise RuntimeError(proc.stderr or "FFmpeg GIF conversion failed.")
+                final_fp = gif_dest
+
+        except DownloadCancelledError:
+            _cleanup_partial_files(request.output_dir, base_path.name)
+            on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
+            return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+        except Exception as exc:  # noqa: BLE001
+            if cancel_event.is_set():
+                _cleanup_partial_files(request.output_dir, base_path.name)
+                on_progress(DownloadProgress(stage="cancelled", percent=0.0, status_text="Download cancelled."))
+                return DownloadResult(success=False, cancelled=True, output_dir=request.output_dir)
+            logger.exception("Download failed")
+            err = _friendly_download_error(exc)
+            on_progress(DownloadProgress(stage="error", percent=0.0, status_text=err))
+            return DownloadResult(success=False, output_dir=request.output_dir, error_message=err)
+
+        expected = base_path.with_suffix(f".{target_ext}")
+        if expected.exists():
+            final_fp = expected
+        elif final_fp is None or not final_fp.exists():
+            matches = [m for m in sorted(request.output_dir.glob(f"{glob_escape(base_path.name)}.*")) if m.suffix not in (".part", ".ytdl")]
+            if matches:
+                final_fp = matches[0]
+
+        size_bytes = final_fp.stat().st_size if (final_fp and final_fp.exists()) else None
+        on_progress(DownloadProgress(stage="finished", percent=100.0, status_text="Download complete!"))
         return DownloadResult(
             success=True,
-            output_file=final_filepath,
-            output_dir=output_dir,
+            output_file=final_fp,
+            output_files=[final_fp] if final_fp else [],
+            output_dir=request.output_dir,
+            format_label=format_label,
+            file_size_bytes=size_bytes,
         )
 
 
@@ -356,13 +555,13 @@ def _friendly_download_error(exc: Exception) -> str:
     msg = str(exc).strip()
     lower = msg.lower()
     if "ffmpeg" in lower:
-        return "FFmpeg encountered an error while processing the media file."
+        return "FFmpeg encountered an error while processing the media."
     if "no space left" in lower or "errno 28" in lower:
         return "Not enough disk space in the selected download folder."
     if "permission denied" in lower or "errno 13" in lower:
-        return "Permission denied writing to the selected download folder."
+        return "Permission denied writing to the selected folder."
     if "requested format is not available" in lower:
-        return "The selected format is no longer available. Click Analyze again to refresh formats."
+        return "That format is no longer available. Click Analyze again to refresh."
     if "timed out" in lower or "connection" in lower or "urlopen error" in lower:
         return "Network connection interrupted during download. Please try again."
     if msg.startswith("ERROR:"):
