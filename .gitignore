@@ -9,6 +9,7 @@ env/
 # Packaging
 build/
 dist/
+release-files/
 *.spec
 
 # Portable runtime data & testing
